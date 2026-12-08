@@ -80,6 +80,29 @@ def _get_entity_id(hass: HomeAssistant, platform: str, unique_id: str) -> str:
     return entity_id
 
 
+@pytest.fixture
+def without_optional_modes(mock_client: MagicMock) -> None:
+    """Simulate an AC that reports no HVAC, fan, swing or preset mode."""
+    status = mock_client.get_status.return_value
+    status.hvac_mode = None
+    status.fan_mode = None
+    status.swing_mode = None
+    status.convenient_mode = None
+
+
+async def test_climate_added_without_optional_modes(
+    hass: HomeAssistant,
+    without_optional_modes: None,
+    setup_integration: MockConfigEntry,
+) -> None:
+    """Climate entity is still created when the AC omits optional modes."""
+    _ = without_optional_modes, setup_integration
+    entity_id = _get_entity_id(hass, "climate", f"{DEVICE_ID}_climate")
+    state = hass.states.get(entity_id)
+    assert state is not None
+    assert state.attributes["swing_mode"] is None
+
+
 class TestClimateState:
     """Tests for the climate entity state representation."""
 

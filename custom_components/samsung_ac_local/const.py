@@ -51,6 +51,7 @@ class Resource(StrEnum):
     TEMPERATURE_DESIRED = "temperature/desired/0"
     WIND_STRENGTH = "wind/strength/vs/0"
     WIND_DIRECTION = "wind/direction/vs/0"
+    WIND_OSCILLATION = "wind/oscillation/vs/0"
     HUMIDITY = "humidity/vs/0"
     LIGHT = "light/vs/0"
     CONVENIENT = "mode/convenient/vs/0"

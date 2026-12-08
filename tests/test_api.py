@@ -973,6 +973,103 @@ class TestConnectionManagement:
         # Verify reconnect was triggered
         mock_connect.assert_called_once()
 
+    @pytest.mark.parametrize("answers_after_reconnect", [True, False])
+    def test_request_no_response_opens_new_session(
+        self, *, answers_after_reconnect: bool
+    ) -> None:
+        """No response drops the session and retries once on a new one."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        client._conn = MagicMock()
+        client._sock = MagicMock()
+        lost = SamsungACRequestError("No response after 2 attempts")
+        second = ("2.05", {}) if answers_after_reconnect else lost
+
+        def do_connect() -> None:
+            client._conn = MagicMock()
+            client._sock = MagicMock()
+
+        with (
+            patch.object(client, "_connect_locked", side_effect=do_connect) as connect,
+            patch.object(client, "_receive_response", side_effect=[lost, second]),
+        ):
+            if answers_after_reconnect:
+                assert client._request_locked(COAP_GET, "power/vs/0") == second
+            else:
+                with pytest.raises(SamsungACRequestError):
+                    client._request_locked(COAP_GET, "power/vs/0")
+
+        connect.assert_called_once()
+        assert client._silent is not answers_after_reconnect
+        assert client.connected is answers_after_reconnect
+
+    def test_get_status_raises_when_ac_is_mute(self) -> None:
+        """get_status fails fast when the power query gets no answer."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+
+        def mute(*_args: object) -> None:
+            client._silent = True
+            msg = "No response after 2 attempts"
+            raise SamsungACRequestError(msg)
+
+        with (
+            patch.object(client, "_request_locked", side_effect=mute) as request,
+            pytest.raises(SamsungACRequestError, match="not responding"),
+        ):
+            client.get_status()
+
+        request.assert_called_once()
+
+    def test_temperature_without_standard_resources(self) -> None:
+        """Models without temperature/* are read and written via items."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        item = {
+            "x.com.samsung.da.current": "33.0",
+            "x.com.samsung.da.desired": "24.0",
+        }
+        status = ACStatus()
+
+        with patch.object(
+            client, "_get", side_effect=[None, {"x.com.samsung.da.items": [item]}]
+        ):
+            client._poll_temperatures(status)
+
+        assert status.current_temperature == 33.0
+        assert status.target_temperature == 24.0
+
+        with patch.object(client, "_post", return_value=True) as post:
+            client.set_target_temperature(23)
+
+        post.assert_called_once_with(
+            Resource.TEMPERATURES,
+            {
+                "x.com.samsung.da.items": [
+                    {
+                        "x.com.samsung.da.id": "0",
+                        "x.com.samsung.da.desired": "23.0",
+                    }
+                ]
+            },
+        )
+
+    def test_swing_via_oscillation_resource(self) -> None:
+        """Models without a current mode swing via wind/oscillation."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        direction = {"x.com.samsung.da.supportedModes": ["Fix", "All"]}
+        oscillation = {"vertical": "Swing", "horizontal": "Fix"}
+        status = ACStatus()
+
+        with patch.object(client, "_get", side_effect=[direction, oscillation]):
+            client._poll_swing(status)
+
+        assert status.swing_mode == SwingMode.VERTICAL
+
+        with patch.object(client, "_post", return_value=True) as post:
+            client.set_swing_mode(SwingMode.HORIZONTAL)
+
+        post.assert_called_once_with(
+            Resource.WIND_OSCILLATION, {"vertical": "Fix", "horizontal": "Swing"}
+        )
+
     def test_host_property(self) -> None:
         """Host property returns the configured address."""
         client = SamsungACClient("10.0.0.1", FAKE_CERT, FAKE_KEY)
