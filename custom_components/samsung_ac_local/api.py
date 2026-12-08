@@ -179,6 +179,12 @@ class SamsungACClient:
         self._sock: socket.socket | None = None
         self._mid: int = 0
         self._lock = threading.Lock()
+        # True when the last request got no answer, even with a new session
+        self._silent: bool = False
+        # True for models without the standard temperature/* resources
+        self._temperature_in_items: bool = False
+        # True for models that swing via wind/oscillation
+        self._swing_in_oscillation: bool = False
 
     @property
     def host(self) -> str:
@@ -216,9 +222,17 @@ class SamsungACClient:
         Returns:
             ACStatus dataclass with current AC state.
 
+        Raises:
+            SamsungACRequestError: If the AC does not answer the power query.
+
         """
         status = ACStatus()
         self._poll_power(status)
+        # Fail fast instead of waiting on every resource of a mute AC
+        if self._silent:
+            msg = f"AC at {self._host} is not responding"
+            raise SamsungACRequestError(msg)
+
         self._poll_mode(status)
         self._poll_temperatures(status)
         self._poll_fan(status)
@@ -322,6 +336,13 @@ class SamsungACClient:
             True if the AC accepted the command.
 
         """
+        if self._temperature_in_items:
+            item = {
+                f"{SAMSUNG_PREFIX}id": "0",
+                f"{SAMSUNG_PREFIX}desired": str(float(temp)),
+            }
+            return self._post(Resource.TEMPERATURES, {f"{SAMSUNG_PREFIX}items": [item]})
+
         return self._post(Resource.TEMPERATURE_DESIRED, {"temperature": temp})
 
     def set_fan_mode(self, mode: FanMode) -> bool:
@@ -351,6 +372,17 @@ class SamsungACClient:
             True if the AC accepted the command.
 
         """
+        if self._swing_in_oscillation:
+            vertical = mode in (SwingMode.VERTICAL, SwingMode.ALL)
+            horizontal = mode in (SwingMode.HORIZONTAL, SwingMode.ALL)
+            return self._post(
+                Resource.WIND_OSCILLATION,
+                {
+                    "vertical": "Swing" if vertical else "Fix",
+                    "horizontal": "Swing" if horizontal else "Fix",
+                },
+            )
+
         return self._post(
             Resource.WIND_DIRECTION,
             {f"{SAMSUNG_PREFIX}modes": mode.value},
@@ -687,26 +719,34 @@ class SamsungACClient:
         """
         Send a CoAP request and wait for the response.
 
-        Reconnects once on failure before raising.
+        On failure, including no response, drops the DTLS session and retries
+        once on a new one before raising.
         """
         for attempt in range(2):
             try:
                 self._ensure_connected()
                 msg = self._build_message(method, path, payload)
                 self._active_conn.send(msg)
-                return self._receive_response()
-            except SamsungACRequestError:
-                raise
+                response = self._receive_response()
             except SamsungACConnectionError:
+                self._silent = True
                 raise
             except Exception as err:
+                # A dead session stays "connected" locally, so always drop it
+                self._disconnect_locked()
                 if attempt == 0:
                     LOGGER.debug("Request to %s failed, reconnecting: %s", path, err)
-                    self._disconnect_locked()
                     continue
+
+                self._silent = True
+                if isinstance(err, SamsungACRequestError):
+                    raise
 
                 msg_str = f"Request to {path} failed after reconnect: {err}"
                 raise SamsungACRequestError(msg_str) from err
+            else:
+                self._silent = False
+                return response
 
         # Unreachable but satisfies type checkers
         return None, None
@@ -781,9 +821,13 @@ class SamsungACClient:
             LOGGER.warning("POST %s: no controlResponse in reply", resource.value)
             return False
 
-        return (
+        accepted = (
             response.get("result") is True or response.get("errorCode") == "unchanged"
         )
+        if not accepted:
+            LOGGER.warning("POST %s rejected: %s", resource.value, response)
+
+        return accepted
 
     # --- Status polling helpers (private) ---
     def _poll_power(self, status: ACStatus) -> None:
@@ -810,6 +854,7 @@ class SamsungACClient:
 
     def _poll_temperatures(self, status: ACStatus) -> None:
         data = self._get(Resource.TEMPERATURE_CURRENT)
+        has_current_resource = data is not None
         if data:
             status.current_temperature = _to_float(data.get("temperature"))
             temp_range = data.get("range")
@@ -823,6 +868,12 @@ class SamsungACClient:
             items = _samsung_val(data, "items")
             if isinstance(items, list) and items:
                 item = items[0]
+                self._temperature_in_items = not has_current_resource
+                if status.current_temperature is None:
+                    status.current_temperature = _to_float(
+                        _samsung_val(item, "current")
+                    )
+
                 status.target_temperature = _to_float(_samsung_val(item, "desired"))
 
                 if status.temperature_min is None:
@@ -847,10 +898,33 @@ class SamsungACClient:
         if not data:
             return
 
+        if _samsung_val(data, "modes") is None and self._poll_oscillation(status):
+            return
+
         status.swing_mode = _parse_enum(SwingMode, _samsung_val(data, "modes"))
         status.supported_swing = _parse_enum_list(
             SwingMode, _samsung_val(data, "supportedModes")
         )
+
+    def _poll_oscillation(self, status: ACStatus) -> bool:
+        """Read swing from wind/oscillation. Returns False if unsupported."""
+        data = self._get(Resource.WIND_OSCILLATION)
+        if not data or "vertical" not in data:
+            return False
+
+        self._swing_in_oscillation = True
+        vertical = data.get("vertical") == "Swing"
+        horizontal = data.get("horizontal") == "Swing"
+        if vertical and horizontal:
+            status.swing_mode = SwingMode.ALL
+        elif vertical:
+            status.swing_mode = SwingMode.VERTICAL
+        elif horizontal:
+            status.swing_mode = SwingMode.HORIZONTAL
+        else:
+            status.swing_mode = SwingMode.FIX
+
+        return True
 
     def _poll_humidity(self, status: ACStatus) -> None:
         data = self._get(Resource.HUMIDITY)
