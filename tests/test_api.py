@@ -6,6 +6,7 @@ status polling, post validation, connection management, and token validation.
 All tests are pure unit tests - no Home Assistant fixtures required.
 """
 
+import logging
 import struct
 from unittest.mock import MagicMock, patch
 
@@ -210,6 +211,20 @@ class TestParseResponse:
         code, payload = client._parse_response(data)
         assert code == "2.05"
         assert payload is None
+
+    def test_bare_break_payload_returns_none_and_logs(
+        self, client: SamsungACClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Bare 0xFF break payload (firmware quirk) returns None and is logged."""
+        # remotedatacontrol/vs/0 occasionally sends a lone break code as payload
+        data = bytes([0x61, (2 << 5) | 5]) + struct.pack("!H", 1) + b"\x01"
+        data += b"\xff\xff"
+        caplog.set_level(logging.DEBUG, logger="custom_components.samsung_ac_local")
+        code, payload = client._parse_response(data)
+        assert code == "2.05"
+        assert payload is None
+        assert "Undecodable CBOR response" in caplog.text
+        assert "raw=ff" in caplog.text
 
     def test_non_dict_cbor_returns_value(self, client: SamsungACClient) -> None:
         """Non-dict CBOR payload (e.g. list) is returned but logged."""

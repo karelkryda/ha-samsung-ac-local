@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from homeassistant.components.button.const import DOMAIN as BUTTON_DOMAIN
 from homeassistant.components.button.const import SERVICE_PRESS
+from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import (
     ATTR_FAN_MODE,
     ATTR_HVAC_MODE,
@@ -29,8 +30,13 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.deprecation import (
+    DeprecatedEntityAttr,
+    DeprecatedEntityProperty,
+)
 from pytest_homeassistant.common import MockConfigEntry
 
+from custom_components.samsung_ac_local.climate import SamsungACClimateEntity
 from custom_components.samsung_ac_local.const import (
     DOMAIN,
     AirPurifyMode,
@@ -118,6 +124,35 @@ class TestClimateState:
         state = hass.states.get(entity_id)
         assert state is not None
         assert state.attributes["current_temperature"] == 24.0
+
+    def test_no_deprecated_class_members(self) -> None:
+        """Climate entity class provides no deprecated ClimateEntity members."""
+        deprecated = {
+            name
+            for name, member in vars(ClimateEntity).items()
+            if isinstance(member, DeprecatedEntityAttr | DeprecatedEntityProperty)
+        }
+        assert deprecated
+        assert deprecated.isdisjoint(vars(SamsungACClimateEntity))
+
+    async def test_no_deprecated_attribute_writes(
+        self,
+        setup_integration: MockConfigEntry,
+    ) -> None:
+        """Coordinator updates write no deprecated climate attributes."""
+        # Every write to a deprecated _attr_ alias goes through its __set__,
+        # before HA deduplicates the warning per process.
+        with patch.object(
+            DeprecatedEntityAttr,
+            "__set__",
+            autospec=True,
+            side_effect=DeprecatedEntityAttr.__set__,
+        ) as deprecated_set:
+            setup_integration.runtime_data.coordinator.async_update_optimistic(
+                target_temperature=25.0
+            )
+
+        deprecated_set.assert_not_called()
 
     async def test_fan_mode(
         self,

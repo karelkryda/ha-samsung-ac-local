@@ -624,8 +624,12 @@ class SamsungACClient:
         payload_start = self._find_payload_offset(data)
         if payload_start is not None:
             raw = data[payload_start:]
-            with contextlib.suppress(cbor2.CBORDecodeError, ValueError):
+            try:
                 payload = cbor2.loads(raw)
+            except (cbor2.CBORDecodeError, ValueError) as err:
+                LOGGER.debug(
+                    "Undecodable CBOR response (%s, raw=%s)", err, raw[:64].hex()
+                )
 
             if payload is not None and not isinstance(payload, dict):
                 LOGGER.debug(
