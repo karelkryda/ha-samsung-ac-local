@@ -63,7 +63,7 @@ Future enhancement: register Observe on all resources for instant push updates, 
 
 ## Testing
 
-Run `pytest tests/` from the project root. Tests mock the DTLS socket layer and do not require a live AC. Uses `pytest-homeassistant-custom-component` for HA integration tests and plain pytest for protocol-level tests.
+Run `pytest tests/` from the project root. Tests mock the DTLS socket layer and do not require a live AC. Uses `pytest-homeassistant` for HA integration tests and plain pytest for protocol-level tests.
 
 ## Ruff Config
 

@@ -55,7 +55,7 @@ tests/
 .venv/bin/pytest tests/test_api.py
 ```
 
-Tests use `pytest-homeassistant-custom-component` for HA integration tests and plain pytest for protocol-level tests. All tests mock the DTLS socket layer and do not require a live AC device.
+Tests use `pytest-homeassistant` for HA integration tests and plain pytest for protocol-level tests. All tests mock the DTLS socket layer and do not require a live AC device.
 
 ## How the certificate works
 

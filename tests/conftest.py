@@ -1,8 +1,9 @@
 """
 Shared pytest fixtures for the Samsung AC Local integration tests.
 
-Uses ``pytest-homeassistant-custom-component`` which provides the
-``hass`` fixture, mock config-entry helpers and a full HA test bed.
+Uses ``pytest-homeassistant`` which provides the ``hass`` fixture,
+mock config-entry helpers and a full HA test bed. Custom integrations
+are enabled by default.
 """
 
 from collections.abc import Generator
@@ -21,11 +22,6 @@ from custom_components.samsung_ac_local.const import (
     Power,
     SwingMode,
 )
-
-
-@pytest.fixture(autouse=True)
-def _auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
-    """Enable loading of custom_components in every test."""
 
 
 @pytest.fixture
