@@ -33,6 +33,7 @@ from .const import (
     FAN_INDEX_TO_MODE,
     FAN_MODE_TO_INDEX,
     HVAC_MODE_WIND,
+    LIGHT_OPTION,
     LOGGER,
     SAMSUNG_PREFIX,
     AirPurifyMode,
@@ -49,6 +50,12 @@ from .const import (
     SwingMode,
     TemperatureUnit,
 )
+
+# The Light mode option is inverted relative to the panel state
+_LIGHT_OPTION_INVERSE: dict[LightMode, LightMode] = {
+    LightMode.ON: LightMode.OFF,
+    LightMode.OFF: LightMode.ON,
+}
 
 
 class SamsungACConnectionError(Exception):
@@ -188,6 +195,9 @@ class SamsungACClient:
 
         # Whether the AC names fan-only mode Wind, read from supportedModes
         self._fan_only_is_wind = False
+
+        # Whether the AC carries the display light in the mode options
+        self._light_in_mode_options = False
 
     @property
     def host(self) -> str:
@@ -403,6 +413,9 @@ class SamsungACClient:
         """
         Set the display panel light.
 
+        On firmwares that carry the light in the mode options, the inverted
+        Light option is written alone, the same way set_beep writes Volume.
+
         Args:
             mode: On or Off.
 
@@ -410,6 +423,10 @@ class SamsungACClient:
             True if the AC accepted the command.
 
         """
+        if self._light_in_mode_options:
+            option = f"{LIGHT_OPTION}_{_LIGHT_OPTION_INVERSE[mode]}"
+            return self._post(Resource.MODE, {f"{SAMSUNG_PREFIX}options": [option]})
+
         return self._post(Resource.LIGHT, {"mode": mode.value})
 
     def set_auto_clean(self, setting: AutoCleanSetting) -> bool:
@@ -846,6 +863,7 @@ class SamsungACClient:
         options = _samsung_val(data, "options")
         if isinstance(options, list):
             _parse_mode_options(status, options)
+            self._light_in_mode_options = _has_mode_option(options, LIGHT_OPTION)
 
     def _poll_temperatures(self, status: ACStatus) -> None:
         data = self._get(Resource.TEMPERATURE_CURRENT)
@@ -903,6 +921,11 @@ class SamsungACClient:
                 status.humidity = int(val)
 
     def _poll_light(self, status: ACStatus) -> None:
+        # /light/vs/0 is a stub on firmwares that carry the light in the mode
+        # options, which _poll_mode has already parsed
+        if self._light_in_mode_options:
+            return
+
         data = self._get(Resource.LIGHT)
         if data:
             status.light = _parse_enum(LightMode, data.get("mode"))
@@ -1089,25 +1112,30 @@ def _parse_mode_options(status: ACStatus, options: list) -> None:
         if not sep:
             continue
 
-        if key == "OutdoorTemp":
+        if key == "OutdoorTemp" and (raw := _to_float(value)) is not None:
             # Samsung reports outdoor temp in Fahrenheit in the options array
-            raw = _to_float(value)
-            if raw is not None:
-                status.outdoor_temperature = round((raw - 32) * 5 / 9, 1)
+            status.outdoor_temperature = round((raw - 32) * 5 / 9, 1)
         elif key == "OutdoorConnection":
             status.outdoor_connected = value == "Connected"
         elif key == "DurationOn":
             status.duration_on_minutes = _to_int(value)
         elif key == "Sleep":
             status.sleep_timer_minutes = _to_int(value)
-        elif key == "AiTemp":
-            raw = _to_float(value)
-            if raw is not None:
-                status.ai_temperature = raw / 10.0
+        elif key == "AiTemp" and (raw := _to_float(value)) is not None:
+            status.ai_temperature = raw / 10.0
         elif key == "SmartCoolClean":
             status.freeze_wash_active = value == FreezeWashAction.START
         elif key == "ProgressSmartClean":
             status.freeze_wash_progress = _to_int(value)
+        elif key == LIGHT_OPTION and (light := _parse_enum(LightMode, value)):
+            status.light = _LIGHT_OPTION_INVERSE[light]
+
+
+def _has_mode_option(options: list, key: str) -> bool:
+    """Return True if the mode options array has an option with the key."""
+    return any(
+        isinstance(opt, str) and opt.rpartition("_")[0] == key for opt in options
+    )
 
 
 def _parse_beep(data: dict) -> BeepVolume | None:

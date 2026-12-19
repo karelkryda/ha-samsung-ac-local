@@ -166,6 +166,11 @@ class LightMode(StrEnum):
     OFF = "Off"
 
 
+# Mode option that carries the display light on firmwares that ignore
+# /light/vs/0. Its value is inverted, Light_On means the panel is dark.
+LIGHT_OPTION = "Light"
+
+
 class BeepVolume(StrEnum):
     """
     Beep volume options.

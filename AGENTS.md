@@ -62,6 +62,7 @@ Future enhancement: register Observe on all resources for instant push updates, 
 - Fan modes use integer indices (0-4), not string names.
 - Some firmwares omit `workingMode` from `mode/vs/0` and report the mode only in the one-element `modes` list.
 - Some firmwares name fan-only mode `Wind` instead of `Fan`. The client reads `Wind` as `HvacMode.FAN` and writes `Wind` when `supportedModes` lists `Wind` and not `Fan`.
+- Some firmwares ignore `/light/vs/0` and carry the display light as a `Light_` option in `mode/vs/0` with inverted values (`Light_On` means the panel is dark). When the options contain it, the client reads the light from it, skips `/light/vs/0` and writes the inverted option alone.
 - AC doesn't verify TLS cert chains - only extracts UUID from subject and checks ACL.
 
 ## Testing

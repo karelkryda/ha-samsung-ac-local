@@ -513,6 +513,30 @@ class TestParseModeOptions:
         assert status.outdoor_temperature is None
         assert status.duration_on_minutes is None
 
+    def test_light_on_option_means_panel_off(self) -> None:
+        """The inverted Light_On option means the panel is off."""
+        status = ACStatus()
+        _parse_mode_options(status, ["Light_On"])
+        assert status.light == LightMode.OFF
+
+    def test_light_off_option_means_panel_on(self) -> None:
+        """The inverted Light_Off option means the panel is on."""
+        status = ACStatus()
+        _parse_mode_options(status, ["Light_Off"])
+        assert status.light == LightMode.ON
+
+    def test_unknown_light_option_value_skipped(self) -> None:
+        """A Light option with an unknown value leaves the light unset."""
+        status = ACStatus()
+        _parse_mode_options(status, ["Light_Dim"])
+        assert status.light is None
+
+    def test_no_light_option_leaves_light_untouched(self) -> None:
+        """Options without a Light option leave the light unchanged."""
+        status = ACStatus(light=LightMode.ON)
+        _parse_mode_options(status, ["Volume_100", "OutdoorTemp_77"])
+        assert status.light == LightMode.ON
+
 
 class TestParseBeep:
     """Tests for _parse_beep volume extraction."""
@@ -898,6 +922,48 @@ class TestStatusPolling:
         )
         assert status.light == LightMode.OFF
 
+    def test_light_from_mode_options_skips_light_resource(self) -> None:
+        """The light comes from the Light option and /light/vs/0 is not read."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        get_responses = {
+            Resource.MODE: {f"{SAMSUNG_PREFIX}options": ["Volume_100", "Light_On"]},
+            Resource.LIGHT: {"mode": "On"},
+        }
+        with patch.object(client, "_get", side_effect=get_responses.get) as mock_get:
+            status = client.get_status()
+
+        assert status.light == LightMode.OFF
+        requested = [c.args[0] for c in mock_get.call_args_list]
+        assert Resource.LIGHT not in requested
+
+    def test_light_resource_polled_without_light_option(self) -> None:
+        """The light comes from /light/vs/0 when the options have no Light option."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        get_responses = {
+            Resource.MODE: {f"{SAMSUNG_PREFIX}options": ["Volume_100"]},
+            Resource.LIGHT: {"mode": "Off"},
+        }
+        with patch.object(client, "_get", side_effect=get_responses.get) as mock_get:
+            status = client.get_status()
+
+        assert status.light == LightMode.OFF
+        requested = [c.args[0] for c in mock_get.call_args_list]
+        assert Resource.LIGHT in requested
+
+    def test_failed_mode_poll_keeps_skipping_light_resource(self) -> None:
+        """A failed mode poll does not fall back to the /light/vs/0 stub."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        first = {Resource.MODE: {f"{SAMSUNG_PREFIX}options": ["Light_On"]}}
+        with patch.object(client, "_get", side_effect=first.get):
+            client.get_status()
+
+        second = {Resource.LIGHT: {}}
+        with patch.object(client, "_get", side_effect=second.get) as mock_get:
+            client.get_status()
+
+        requested = [c.args[0] for c in mock_get.call_args_list]
+        assert Resource.LIGHT not in requested
+
     def test_alarms_polling(self) -> None:
         """Alarms are populated from items list."""
         status = self._poll(
@@ -1070,6 +1136,101 @@ class TestPostValidation:
             side_effect=SamsungACRequestError("no response"),
         ):
             assert client._post(Resource.POWER, {"power": "On"}) is False
+
+
+class TestSetLight:
+    """Tests for the resource and payload set_light writes."""
+
+    def _client_after_polls(self, *responses: dict) -> SamsungACClient:
+        """Create a client and run get_status once per canned response set."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        for get_responses in responses:
+            with patch.object(client, "_get", side_effect=get_responses.get):
+                client.get_status()
+
+        return client
+
+    def _mode_options(self, options: list) -> dict:
+        """Build a mode resource response with the given options."""
+        return {Resource.MODE: {f"{SAMSUNG_PREFIX}options": options}}
+
+    def test_turn_on_writes_light_off_option(self) -> None:
+        """Turning the panel on writes the inverted Light_Off option alone."""
+        client = self._client_after_polls(self._mode_options(["Light_On"]))
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_light(LightMode.ON) is True
+
+        mock_post.assert_called_once_with(
+            Resource.MODE, {f"{SAMSUNG_PREFIX}options": ["Light_Off"]}
+        )
+
+    def test_turn_off_writes_light_on_option(self) -> None:
+        """Turning the panel off writes the inverted Light_On option alone."""
+        client = self._client_after_polls(
+            self._mode_options(["Volume_100", "Light_Off"])
+        )
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_light(LightMode.OFF) is True
+
+        mock_post.assert_called_once_with(
+            Resource.MODE, {f"{SAMSUNG_PREFIX}options": ["Light_On"]}
+        )
+
+    def test_light_resource_written_before_mode_poll(self) -> None:
+        """The light is written to /light/vs/0 before the options are known."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_light(LightMode.ON) is True
+
+        mock_post.assert_called_once_with(Resource.LIGHT, {"mode": "On"})
+
+    def test_light_resource_written_without_light_option(self) -> None:
+        """The light is written to /light/vs/0 when the options have no Light."""
+        client = self._client_after_polls(self._mode_options(["Volume_100"]))
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_light(LightMode.OFF) is True
+
+        mock_post.assert_called_once_with(Resource.LIGHT, {"mode": "Off"})
+
+    def test_failed_mode_poll_keeps_light_option(self) -> None:
+        """A failed mode poll keeps writing the Light option learned earlier."""
+        client = self._client_after_polls(self._mode_options(["Light_On"]), {})
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_light(LightMode.ON) is True
+
+        mock_post.assert_called_once_with(
+            Resource.MODE, {f"{SAMSUNG_PREFIX}options": ["Light_Off"]}
+        )
+
+    def test_options_without_light_return_to_light_resource(self) -> None:
+        """Options that no longer have a Light option switch back to /light/vs/0."""
+        client = self._client_after_polls(
+            self._mode_options(["Light_On"]), self._mode_options(["Volume_100"])
+        )
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_light(LightMode.ON) is True
+
+        mock_post.assert_called_once_with(Resource.LIGHT, {"mode": "On"})
+
+    def test_non_list_options_keep_light_option(self) -> None:
+        """Options that are not a list keep the Light option learned earlier."""
+        client = self._client_after_polls(
+            self._mode_options(["Light_On"]),
+            {Resource.MODE: {f"{SAMSUNG_PREFIX}options": "Light_On"}},
+        )
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_light(LightMode.ON) is True
+
+        mock_post.assert_called_once_with(
+            Resource.MODE, {f"{SAMSUNG_PREFIX}options": ["Light_Off"]}
+        )
 
 
 class TestConnectionManagement:
