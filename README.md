@@ -1,11 +1,9 @@
 # Samsung AC Local
 
-[![HACS](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://hacs.xyz)
-
 Local control of Samsung OCF air conditioners via DTLS/CoAP - no cloud, no SmartThings dependency after initial pairing.
 
 > [!IMPORTANT]
-> This is a personal project built for my own Samsung AC. I'm sharing it publicly in case it helps someone else, but please keep in mind that I can't guarantee it will work with your setup. I won't necessarily respond to issues or feature requests, and I only plan to extend the integration as far as my own needs go. See [LICENSE](LICENSE) for details. If it works for you - awesome! If not - you're on your own.
+> This is a personal project built and tested on my own Samsung AC. Support is best effort. I read issues and pull requests, but I can't promise a fix or a feature for every unit. See [LICENSE](LICENSE) for details.
 
 ## Features
 
@@ -13,6 +11,7 @@ Local control of Samsung OCF air conditioners via DTLS/CoAP - no cloud, no Smart
 - Persistent connection with ~50ms command latency
 - Zero-config certificate - just enter the AC's IP address
 - Full climate entity (HVAC modes, temperature, fan, swing, presets)
+- Celsius and Fahrenheit units, following the unit the AC reports
 - WindFree, Sleep, Quiet, Smart, Speed, DryComfort preset modes
 - Sensors: outdoor temperature, energy consumption, filter usage, WiFi RSSI
 - Switches: display light, beep, air purify, auto-clean
@@ -25,11 +24,17 @@ Local control of Samsung OCF air conditioners via DTLS/CoAP - no cloud, no Smart
 - AC must have been paired with SmartThings at least once (this provisions the necessary ACL)
 - AC on the same local network as Home Assistant
 
+<!-- ha-marketplace:exclude-start -->
+
 ## Installation
 
-### HACS (recommended)
+### Marketplace (recommended)
 
-1. Add this repository as a custom repository in HACS
+Requires Home Assistant 2026.11 or newer.
+
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=karelkryda&repository=ha-samsung-ac-local&category=integration)
+
+1. Select this badge, or go to Settings > Marketplace, select Add from link and enter `https://github.com/karelkryda/ha-samsung-ac-local`
 2. Install "Samsung AC Local"
 3. Restart Home Assistant
 
@@ -37,7 +42,11 @@ Local control of Samsung OCF air conditioners via DTLS/CoAP - no cloud, no Smart
 
 Copy `custom_components/samsung_ac_local` to your HA `config/custom_components/` directory.
 
+<!-- ha-marketplace:exclude-end -->
+
 ## Configuration
+
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=samsung_ac_local)
 
 1. Go to Settings > Devices & Services > Add Integration
 2. Search for "Samsung AC Local"
@@ -62,6 +71,13 @@ SmartThings cloud control continues to work in parallel.
 ## Supported models
 
 Tested on Samsung WindFree 2 (AR series). Should work with any Samsung OCF air conditioner that uses DTLS/CoAP on port 49154 after SmartThings pairing.
+
+Users have reported these firmware variants, and the integration handles how they differ from the EU firmware:
+
+- US WindFree units on the ARA-WW firmware (`TP1X_DA-AC-RAC-01001_0000`)
+- `TP2X_RAC_20K` units (firmware `11260324`)
+- US FJM multi-zone heads (AR07, AR09 and AR12 `CSFCMWKNCV`)
+- WindFree units sold in Brazil (`TP1X_DA-AC-RAC-01011_0000`)
 
 ## Credits
 

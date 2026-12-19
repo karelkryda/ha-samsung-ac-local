@@ -1,8 +1,10 @@
 {
   "domain": "samsung_ac_local",
   "name": "Samsung AC Local",
+  "categories": ["climate.heat_pumps_air_conditioning"],
   "codeowners": ["@karelkryda"],
   "config_flow": true,
+  "connectivity": ["network"],
   "documentation": "https://github.com/karelkryda/ha-samsung-ac-local",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/karelkryda/ha-samsung-ac-local/issues",
