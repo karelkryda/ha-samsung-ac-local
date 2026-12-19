@@ -1,0 +1,101 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Samsung AC Local",
+        "description": "Configure o controle local do seu ar-condicionado Samsung. O ar precisa estar pareado com o SmartThings e acessível pela rede do Home Assistant.",
+        "data": {
+          "host": "Endereço IP do ar-condicionado"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Não foi possível conectar ao ar-condicionado. Confira o endereço IP, se ele está na rede e se foi pareado com o SmartThings."
+    },
+    "abort": {
+      "already_configured": "Este ar-condicionado já está configurado."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Opções do Samsung AC Local",
+        "data": {
+          "poll_interval": "Intervalo de atualização (segundos)"
+        }
+      }
+    }
+  },
+  "entity": {
+    "climate": {
+      "samsung_ac": {
+        "state_attributes": {
+          "fan_mode": {
+            "state": {
+              "auto": "Automático",
+              "low": "Baixo",
+              "medium": "Médio",
+              "high": "Alto",
+              "turbo": "Turbo"
+            }
+          },
+          "swing_mode": {
+            "state": {
+              "off": "Fixo",
+              "vertical": "Vertical",
+              "horizontal": "Horizontal",
+              "both": "Vertical e horizontal"
+            }
+          },
+          "preset_mode": {
+            "state": {
+              "none": "Nenhum",
+              "sleep": "Dormir bem",
+              "quiet": "Silencioso",
+              "smart": "Econômico",
+              "boost": "Máx. (rápido)",
+              "windfree": "WindFree",
+              "windfree_sleep": "WindFree e Dormir Bem",
+              "comfort": "Conforto"
+            }
+          }
+        }
+      }
+    },
+    "sensor": {
+      "outdoor_temperature": { "name": "Temperatura externa" },
+      "energy": { "name": "Consumo de energia" },
+      "filter_usage": { "name": "Uso do filtro" },
+      "rssi": { "name": "Sinal Wi-Fi" },
+      "duration_on": { "name": "Tempo ligado" },
+      "auto_clean_progress": { "name": "Progresso da limpeza automática" },
+      "freeze_wash_progress": { "name": "Progresso da limpeza por congelamento" },
+      "filter_capacity": { "name": "Capacidade do filtro" },
+      "filter_status": { "name": "Estado do filtro" },
+      "sleep_timer": { "name": "Timer de sono" },
+      "ai_temperature": { "name": "Temperatura da IA" },
+      "operation_count": { "name": "Contagem de operações" },
+      "ai_sleep_elapsed": { "name": "Tempo de sono com IA" }
+    },
+    "switch": {
+      "display_light": { "name": "Luz do visor" },
+      "beep": { "name": "Bipe" },
+      "air_purify": { "name": "Purificar ar" },
+      "auto_clean": { "name": "Limpar Automaticamente" }
+    },
+    "button": {
+      "start_auto_clean": { "name": "Iniciar limpeza automática" },
+      "stop_auto_clean": { "name": "Parar limpeza automática" },
+      "start_freeze_wash": { "name": "Iniciar limpeza por congelamento" },
+      "stop_freeze_wash": { "name": "Parar limpeza por congelamento" }
+    },
+    "binary_sensor": {
+      "cloud_connected": { "name": "Conectado à nuvem" },
+      "auto_clean_active": { "name": "Limpeza automática em andamento" },
+      "freeze_wash_active": { "name": "Limpeza por congelamento em andamento" },
+      "outdoor_connected": { "name": "Unidade externa conectada" },
+      "ai_sleep_active": { "name": "Sono com IA ativo" },
+      "mute_once": { "name": "Silenciar uma vez" }
+    }
+  }
+}
