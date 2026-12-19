@@ -1070,6 +1070,22 @@ class TestPostValidation:
         )
         assert result is True
 
+    def test_rejected_result_logged(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Rejects 2.04 with controlResponse.result=False and logs the reason."""
+        response = {"result": False, "errorCode": "invalid"}
+        result = self._post("2.04", {"controlResponse": response}, {"power": "On"})
+        assert result is False
+        assert "POST power/vs/0 rejected" in caplog.text
+        assert "'errorCode': 'invalid'" in caplog.text
+
+    def test_accepted_result_not_logged(self, caplog: pytest.LogCaptureFixture) -> None:
+        """Accepting 2.04 with controlResponse.result=True logs no warning."""
+        result = self._post(
+            "2.04", {"controlResponse": {"result": True}}, {"power": "On"}
+        )
+        assert result is True
+        assert "rejected" not in caplog.text
+
     def test_wrong_code_rejected(self) -> None:
         """Rejects non-2.04 response codes."""
         result = self._post(

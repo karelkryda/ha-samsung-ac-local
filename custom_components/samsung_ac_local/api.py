@@ -825,9 +825,13 @@ class SamsungACClient:
             LOGGER.warning("POST %s: no controlResponse in reply", resource.value)
             return False
 
-        return (
+        accepted = (
             response.get("result") is True or response.get("errorCode") == "unchanged"
         )
+        if not accepted:
+            LOGGER.warning("POST %s rejected: %s", resource.value, response)
+
+        return accepted
 
     # --- Status polling helpers (private) ---
     def _poll_power(self, status: ACStatus) -> None:
