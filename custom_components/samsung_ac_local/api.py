@@ -45,6 +45,7 @@ from .const import (
     FreezeWashAction,
     HvacMode,
     LightMode,
+    Oscillation,
     Power,
     Resource,
     SwingMode,
@@ -55,6 +56,17 @@ from .const import (
 _LIGHT_OPTION_INVERSE: dict[LightMode, LightMode] = {
     LightMode.ON: LightMode.OFF,
     LightMode.OFF: LightMode.ON,
+}
+
+# Swing mode -> (vertical, horizontal) state in wind/oscillation/vs/0
+_SWING_TO_OSCILLATION: dict[SwingMode, tuple[Oscillation, Oscillation]] = {
+    SwingMode.FIX: (Oscillation.FIX, Oscillation.FIX),
+    SwingMode.VERTICAL: (Oscillation.SWING, Oscillation.FIX),
+    SwingMode.HORIZONTAL: (Oscillation.FIX, Oscillation.SWING),
+    SwingMode.ALL: (Oscillation.SWING, Oscillation.SWING),
+}
+_OSCILLATION_TO_SWING: dict[tuple[Oscillation, Oscillation], SwingMode] = {
+    v: k for k, v in _SWING_TO_OSCILLATION.items()
 }
 
 
@@ -198,6 +210,9 @@ class SamsungACClient:
 
         # Whether the AC carries the display light in the mode options
         self._light_in_mode_options = False
+
+        # Whether the AC swings through wind/oscillation/vs/0
+        self._swing_in_oscillation = False
 
     @property
     def host(self) -> str:
@@ -376,6 +391,13 @@ class SamsungACClient:
             True if the AC accepted the command.
 
         """
+        if self._swing_in_oscillation:
+            vertical, horizontal = _SWING_TO_OSCILLATION[mode]
+            return self._post(
+                Resource.WIND_OSCILLATION,
+                {"vertical": vertical.value, "horizontal": horizontal.value},
+            )
+
         return self._post(
             Resource.WIND_DIRECTION,
             {f"{SAMSUNG_PREFIX}modes": mode.value},
@@ -912,7 +934,19 @@ class SamsungACClient:
         if not data:
             return
 
-        status.swing_mode = _parse_enum(SwingMode, _samsung_val(data, "modes"))
+        # Some firmwares report no current mode here and swing through
+        # wind/oscillation/vs/0 instead
+        mode = _samsung_val(data, "modes")
+        if mode is None:
+            oscillation = self._get(Resource.WIND_OSCILLATION)
+            swing = _parse_oscillation(oscillation)
+            if swing is not None:
+                self._swing_in_oscillation = True
+        else:
+            self._swing_in_oscillation = False
+            swing = _parse_enum(SwingMode, mode)
+
+        status.swing_mode = swing
         status.supported_swing = _parse_enum_list(
             SwingMode, _samsung_val(data, "supportedModes")
         )
@@ -1104,6 +1138,22 @@ def _parse_hvac_mode_list(values: list) -> list[HvacMode]:
     """Convert supported HVAC modes, reading Wind as FAN without duplicates."""
     modes = (_parse_hvac_mode(v) for v in values)
     return list(dict.fromkeys(m for m in modes if m is not None))
+
+
+def _parse_oscillation(data: dict | None) -> SwingMode | None:
+    """Convert a wind/oscillation reply to a swing mode, None without a valid axis."""
+    if not data:
+        return None
+
+    vertical = _parse_enum(Oscillation, data.get("vertical"))
+    horizontal = _parse_enum(Oscillation, data.get("horizontal"))
+    if vertical is None and horizontal is None:
+        return None
+
+    # An axis the reply leaves out does not swing
+    return _OSCILLATION_TO_SWING[
+        vertical or Oscillation.FIX, horizontal or Oscillation.FIX
+    ]
 
 
 def _parse_mode_options(status: ACStatus, options: list) -> None:

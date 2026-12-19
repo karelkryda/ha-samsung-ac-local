@@ -22,6 +22,7 @@ from custom_components.samsung_ac_local.api import (
     _parse_enum,
     _parse_enum_list,
     _parse_mode_options,
+    _parse_oscillation,
     _samsung_val,
     _to_float,
     _to_int,
@@ -40,6 +41,7 @@ from custom_components.samsung_ac_local.const import (
     FanMode,
     HvacMode,
     LightMode,
+    Oscillation,
     Power,
     Resource,
     SwingMode,
@@ -538,6 +540,39 @@ class TestParseModeOptions:
         assert status.light == LightMode.ON
 
 
+class TestParseOscillation:
+    """Tests for _parse_oscillation swing mode conversion."""
+
+    @pytest.mark.parametrize(
+        ("data", "expected"),
+        [
+            ({"vertical": "Fix", "horizontal": "Fix"}, SwingMode.FIX),
+            ({"vertical": "Swing", "horizontal": "Fix"}, SwingMode.VERTICAL),
+            ({"vertical": "Fix", "horizontal": "Swing"}, SwingMode.HORIZONTAL),
+            ({"vertical": "Swing", "horizontal": "Swing"}, SwingMode.ALL),
+        ],
+    )
+    def test_both_axes(self, data: dict, expected: SwingMode) -> None:
+        """Both axes map to the matching swing mode."""
+        assert _parse_oscillation(data) == expected
+
+    def test_missing_horizontal_does_not_swing(self) -> None:
+        """A reply without the horizontal axis swings vertically only."""
+        assert _parse_oscillation({"vertical": "Swing"}) == SwingMode.VERTICAL
+
+    def test_missing_vertical_does_not_swing(self) -> None:
+        """A reply without the vertical axis swings horizontally only."""
+        assert _parse_oscillation({"horizontal": "Swing"}) == SwingMode.HORIZONTAL
+
+    @pytest.mark.parametrize(
+        "data",
+        [None, {}, {"vertical": "Auto"}, {"vertical": "Auto", "horizontal": 1}],
+    )
+    def test_no_valid_axis_returns_none(self, data: dict | None) -> None:
+        """A reply without a valid axis has no swing mode."""
+        assert _parse_oscillation(data) is None
+
+
 class TestParseBeep:
     """Tests for _parse_beep volume extraction."""
 
@@ -803,6 +838,40 @@ class TestStatusPolling:
             SwingMode.VERTICAL,
             SwingMode.ALL,
         ]
+
+    def test_swing_with_mode_skips_oscillation(self) -> None:
+        """A direction resource with a current mode does not read oscillation."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        get_responses = {
+            Resource.WIND_DIRECTION: {f"{SAMSUNG_PREFIX}modes": "Fix"},
+            Resource.WIND_OSCILLATION: {"vertical": "Swing", "horizontal": "Swing"},
+        }
+        with patch.object(client, "_get", side_effect=get_responses.get) as mock_get:
+            status = client.get_status()
+
+        assert status.swing_mode == SwingMode.FIX
+        requested = [c.args[0] for c in mock_get.call_args_list]
+        assert Resource.WIND_OSCILLATION not in requested
+
+    def test_swing_from_oscillation(self) -> None:
+        """Swing comes from oscillation when direction reports no current mode."""
+        status = self._poll(
+            {
+                Resource.WIND_DIRECTION: {
+                    f"{SAMSUNG_PREFIX}supportedModes": ["Fix", "All"],
+                },
+                Resource.WIND_OSCILLATION: {"vertical": "Swing", "horizontal": "Fix"},
+            }
+        )
+        assert status.swing_mode == SwingMode.VERTICAL
+        assert status.supported_swing == [SwingMode.FIX, SwingMode.ALL]
+
+    def test_swing_unknown_without_mode_or_oscillation(self) -> None:
+        """Swing stays unknown when direction has no mode and oscillation fails."""
+        status = self._poll(
+            {Resource.WIND_DIRECTION: {f"{SAMSUNG_PREFIX}supportedModes": []}}
+        )
+        assert status.swing_mode is None
 
     def test_convenient_polling(self) -> None:
         """Convenient mode and supported modes are populated."""
@@ -1152,6 +1221,118 @@ class TestPostValidation:
             side_effect=SamsungACRequestError("no response"),
         ):
             assert client._post(Resource.POWER, {"power": "On"}) is False
+
+
+class TestSetSwingMode:
+    """Tests for the resource and payload set_swing_mode writes."""
+
+    def _client_after_polls(self, *responses: dict) -> SamsungACClient:
+        """Create a client and run get_status once per canned response set."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        for get_responses in responses:
+            with patch.object(client, "_get", side_effect=get_responses.get):
+                client.get_status()
+
+        return client
+
+    def _oscillation_poll(self) -> dict:
+        """Build responses for an AC that swings through oscillation."""
+        return {
+            Resource.WIND_DIRECTION: {f"{SAMSUNG_PREFIX}supportedModes": ["Fix"]},
+            Resource.WIND_OSCILLATION: {"vertical": "Fix", "horizontal": "Fix"},
+        }
+
+    def _direction_poll(self) -> dict:
+        """Build responses for an AC that reports its mode in wind/direction."""
+        return {Resource.WIND_DIRECTION: {f"{SAMSUNG_PREFIX}modes": "Fix"}}
+
+    @pytest.mark.parametrize(
+        ("mode", "vertical", "horizontal"),
+        [
+            (SwingMode.FIX, Oscillation.FIX, Oscillation.FIX),
+            (SwingMode.VERTICAL, Oscillation.SWING, Oscillation.FIX),
+            (SwingMode.HORIZONTAL, Oscillation.FIX, Oscillation.SWING),
+            (SwingMode.ALL, Oscillation.SWING, Oscillation.SWING),
+        ],
+    )
+    def test_oscillation_written(
+        self, mode: SwingMode, vertical: Oscillation, horizontal: Oscillation
+    ) -> None:
+        """Swing is written to oscillation once the AC swings through it."""
+        client = self._client_after_polls(self._oscillation_poll())
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_swing_mode(mode) is True
+
+        mock_post.assert_called_once_with(
+            Resource.WIND_OSCILLATION,
+            {"vertical": vertical.value, "horizontal": horizontal.value},
+        )
+
+    def test_direction_written_before_swing_poll(self) -> None:
+        """Swing is written to wind/direction before the swing resources are known."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_swing_mode(SwingMode.ALL) is True
+
+        mock_post.assert_called_once_with(
+            Resource.WIND_DIRECTION, {f"{SAMSUNG_PREFIX}modes": "All"}
+        )
+
+    def test_direction_with_mode_returns_to_direction(self) -> None:
+        """A direction resource reporting a mode again switches writes back to it."""
+        client = self._client_after_polls(
+            self._oscillation_poll(), self._direction_poll()
+        )
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_swing_mode(SwingMode.ALL) is True
+
+        mock_post.assert_called_once_with(
+            Resource.WIND_DIRECTION, {f"{SAMSUNG_PREFIX}modes": "All"}
+        )
+
+    def test_direction_written_without_oscillation(self) -> None:
+        """Swing is written to wind/direction when oscillation gives no state."""
+        no_oscillation = {
+            Resource.WIND_DIRECTION: {f"{SAMSUNG_PREFIX}supportedModes": ["Fix"]},
+        }
+        client = self._client_after_polls(no_oscillation)
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_swing_mode(SwingMode.ALL) is True
+
+        mock_post.assert_called_once_with(
+            Resource.WIND_DIRECTION, {f"{SAMSUNG_PREFIX}modes": "All"}
+        )
+
+    def test_failed_oscillation_poll_keeps_oscillation(self) -> None:
+        """A failed oscillation poll keeps writing to oscillation."""
+        failed_oscillation = {
+            Resource.WIND_DIRECTION: {f"{SAMSUNG_PREFIX}supportedModes": ["Fix"]},
+        }
+        client = self._client_after_polls(self._oscillation_poll(), failed_oscillation)
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_swing_mode(SwingMode.ALL) is True
+
+        mock_post.assert_called_once_with(
+            Resource.WIND_OSCILLATION,
+            {"vertical": "Swing", "horizontal": "Swing"},
+        )
+
+    def test_failed_direction_poll_keeps_oscillation(self) -> None:
+        """A failed wind/direction poll keeps writing to oscillation."""
+        client = self._client_after_polls(self._oscillation_poll(), {})
+
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_swing_mode(SwingMode.ALL) is True
+
+        mock_post.assert_called_once_with(
+            Resource.WIND_OSCILLATION,
+            {"vertical": "Swing", "horizontal": "Swing"},
+        )
 
 
 class TestSetLight:

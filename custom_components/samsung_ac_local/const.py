@@ -55,6 +55,7 @@ class Resource(StrEnum):
     TEMPERATURE_DESIRED = "temperature/desired/0"
     WIND_STRENGTH = "wind/strength/vs/0"
     WIND_DIRECTION = "wind/direction/vs/0"
+    WIND_OSCILLATION = "wind/oscillation/vs/0"
     HUMIDITY = "humidity/vs/0"
     LIGHT = "light/vs/0"
     CONVENIENT = "mode/convenient/vs/0"
@@ -132,6 +133,17 @@ class SwingMode(StrEnum):
     VERTICAL = "Up_And_Low"
     HORIZONTAL = "Left_And_Right"
     ALL = "All"
+
+
+class Oscillation(StrEnum):
+    """
+    Swing state of one axis in wind/oscillation/vs/0.
+
+    Used on firmwares whose wind/direction/vs/0 reports no current mode.
+    """
+
+    FIX = "Fix"
+    SWING = "Swing"
 
 
 class ConvenientMode(StrEnum):
