@@ -24,6 +24,7 @@ from OpenSSL import SSL, crypto
 from .const import (
     COAP_FORMAT_CBOR,
     COAP_GET,
+    COAP_NOT_FOUND,
     COAP_OPTION_EXT_THRESHOLD,
     COAP_OPTION_EXT_TWO_BYTE,
     COAP_PAYLOAD_MARKER,
@@ -214,6 +215,10 @@ class SamsungACClient:
         # Whether the AC swings through wind/oscillation/vs/0
         self._swing_in_oscillation = False
 
+        # Whether the AC has no temperature/current/0 and keeps temperatures
+        # only in temperatures/vs/0
+        self._temperature_in_items = False
+
     @property
     def host(self) -> str:
         """Return the AC host address."""
@@ -362,6 +367,13 @@ class SamsungACClient:
             True if the AC accepted the command.
 
         """
+        if self._temperature_in_items:
+            item = {
+                f"{SAMSUNG_PREFIX}id": "0",
+                f"{SAMSUNG_PREFIX}desired": str(float(temp)),
+            }
+            return self._post(Resource.TEMPERATURES, {f"{SAMSUNG_PREFIX}items": [item]})
+
         return self._post(Resource.TEMPERATURE_DESIRED, {"temperature": temp})
 
     def set_fan_mode(self, mode: FanMode) -> bool:
@@ -803,24 +815,34 @@ class SamsungACClient:
     # --- Convenience wrappers (private) ---
     def _get(self, resource: Resource) -> dict | None:
         """GET a resource, returning the parsed payload or None."""
+        _, data = self._get_response(resource)
+        return data
+
+    def _get_response(self, resource: Resource) -> tuple[str | None, dict | None]:
+        """
+        GET a resource, returning the response code and the parsed payload.
+
+        The code is None when the request failed. The payload is None unless
+        the code is 2.xx and the body is a dict.
+        """
         with self._lock:
             try:
                 code, data = self._request_locked(COAP_GET, resource.value)
             except (SamsungACConnectionError, SamsungACRequestError) as err:
                 LOGGER.warning("GET %s failed: %s", resource.value, err)
-                return None
+                return None, None
 
         if code and code.startswith("2."):
             if isinstance(data, dict):
-                return data
+                return code, data
 
             LOGGER.debug(
                 "GET %s returned non-dict payload: %s", resource.value, type(data)
             )
-            return None
+            return code, None
 
         LOGGER.debug("GET %s returned %s", resource.value, code)
-        return None
+        return code, None
 
     def _post(self, resource: Resource, payload: dict) -> bool:
         """POST to a resource, returning True if the AC accepted the command."""
@@ -892,7 +914,14 @@ class SamsungACClient:
             self._light_in_mode_options = _has_mode_option(options, LIGHT_OPTION)
 
     def _poll_temperatures(self, status: ACStatus) -> None:
-        data = self._get(Resource.TEMPERATURE_CURRENT)
+        # Some firmwares answer 4.04 here and keep the current and desired
+        # temperatures only in temperatures/vs/0
+        code, data = self._get_response(Resource.TEMPERATURE_CURRENT)
+        if code == COAP_NOT_FOUND:
+            self._temperature_in_items = True
+        elif code is not None and code.startswith("2."):
+            self._temperature_in_items = False
+
         if data:
             status.current_temperature = _to_float(data.get("temperature"))
             units = data.get("units")
@@ -910,6 +939,11 @@ class SamsungACClient:
             items = _samsung_val(data, "items")
             if isinstance(items, list) and items:
                 item = items[0]
+                if self._temperature_in_items:
+                    status.current_temperature = _to_float(
+                        _samsung_val(item, "current")
+                    )
+
                 status.target_temperature = _to_float(_samsung_val(item, "desired"))
 
                 if status.temperature_min is None:

@@ -64,6 +64,7 @@ Future enhancement: register Observe on all resources for instant push updates, 
 - Some firmwares name fan-only mode `Wind` instead of `Fan`. The client reads `Wind` as `HvacMode.FAN` and writes `Wind` when `supportedModes` lists `Wind` and not `Fan`.
 - Some firmwares ignore `/light/vs/0` and carry the display light as a `Light_` option in `mode/vs/0` with inverted values (`Light_On` means the panel is dark). When the options contain it, the client reads the light from it, skips `/light/vs/0` and writes the inverted option alone.
 - Some firmwares report no current mode in `wind/direction/vs/0` and swing through `wind/oscillation/vs/0`, with `vertical` and `horizontal` set to `Swing` or `Fix`. The client reads and writes swing there while `wind/direction/vs/0` has no mode.
+- Some firmwares answer 4.04 on `temperature/current/0` and `temperature/desired/0` and keep the current and desired temperatures only in the `temperatures/vs/0` item. After a 4.04 on `temperature/current/0`, the client reads the current temperature from the item and writes the desired one as `{"x.com.samsung.da.items": [{"x.com.samsung.da.id": "0", "x.com.samsung.da.desired": "<temp>"}]}`. Any 2.xx answer switches back, and a failed GET keeps the last decision.
 - AC doesn't verify TLS cert chains - only extracts UUID from subject and checks ACL.
 
 ## Testing

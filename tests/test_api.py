@@ -8,6 +8,7 @@ All tests are pure unit tests - no Home Assistant fixtures required.
 
 import logging
 import struct
+from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
 import cbor2
@@ -50,6 +51,21 @@ from custom_components.samsung_ac_local.const import (
 
 FAKE_CERT = "-----BEGIN CERTIFICATE-----\nfake\n-----END CERTIFICATE-----"
 FAKE_KEY = "-----BEGIN EC PRIVATE KEY-----\nfake\n-----END EC PRIVATE KEY-----"
+
+
+def _canned_get_response(
+    responses: dict,
+) -> Callable[[Resource], tuple[str | None, dict | None]]:
+    """Answer GETs with 2.05 and the canned payload, or a (code, payload) tuple."""
+
+    def get_response(resource: Resource) -> tuple[str | None, dict | None]:
+        value = responses.get(resource)
+        if isinstance(value, tuple):
+            return value
+
+        return ("2.05", value) if value is not None else (None, None)
+
+    return get_response
 
 
 @pytest.fixture
@@ -603,15 +619,15 @@ class TestParseBeep:
 
 
 class TestStatusPolling:
-    """Tests for get_status with mocked _get responses."""
+    """Tests for get_status with mocked GET responses."""
 
     def _poll(self, get_responses: dict) -> ACStatus:
-        """Create a client, mock _get with canned responses, call get_status."""
+        """Create a client, mock GETs with canned responses, call get_status."""
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
         with patch.object(
             client,
-            "_get",
-            side_effect=get_responses.get,
+            "_get_response",
+            side_effect=_canned_get_response(get_responses),
         ):
             return client.get_status()
 
@@ -766,6 +782,45 @@ class TestStatusPolling:
         assert status.temperature_max == 30.0
         assert status.temperature_step == 1.0
 
+    def test_temperature_from_items_when_current_not_found(self) -> None:
+        """Current and target come from temperatures/vs/0 when current is 4.04."""
+        status = self._poll(
+            {
+                Resource.TEMPERATURE_CURRENT: ("4.04", None),
+                Resource.TEMPERATURES: {
+                    f"{SAMSUNG_PREFIX}items": [
+                        {
+                            f"{SAMSUNG_PREFIX}current": "23.0",
+                            f"{SAMSUNG_PREFIX}desired": "21.0",
+                        },
+                    ],
+                },
+            }
+        )
+        assert status.current_temperature == 23.0
+        assert status.target_temperature == 21.0
+
+    @pytest.mark.parametrize(
+        ("current", "expected"),
+        [
+            ({"temperature": 24.5}, 24.5),
+            (None, None),
+        ],
+    )
+    def test_item_current_ignored_with_current_resource(
+        self, current: dict | None, expected: float | None
+    ) -> None:
+        """The item current is ignored when current answers or its GET fails."""
+        status = self._poll(
+            {
+                Resource.TEMPERATURE_CURRENT: current,
+                Resource.TEMPERATURES: {
+                    f"{SAMSUNG_PREFIX}items": [{f"{SAMSUNG_PREFIX}current": "23.0"}],
+                },
+            }
+        )
+        assert status.current_temperature == expected
+
     def test_temperature_unit_fahrenheit(self) -> None:
         """Temperature unit F is read from the units field."""
         status = self._poll(
@@ -846,7 +901,9 @@ class TestStatusPolling:
             Resource.WIND_DIRECTION: {f"{SAMSUNG_PREFIX}modes": "Fix"},
             Resource.WIND_OSCILLATION: {"vertical": "Swing", "horizontal": "Swing"},
         }
-        with patch.object(client, "_get", side_effect=get_responses.get) as mock_get:
+        with patch.object(
+            client, "_get_response", side_effect=_canned_get_response(get_responses)
+        ) as mock_get:
             status = client.get_status()
 
         assert status.swing_mode == SwingMode.FIX
@@ -998,7 +1055,9 @@ class TestStatusPolling:
             Resource.MODE: {f"{SAMSUNG_PREFIX}options": ["Volume_100", "Light_On"]},
             Resource.LIGHT: {"mode": "On"},
         }
-        with patch.object(client, "_get", side_effect=get_responses.get) as mock_get:
+        with patch.object(
+            client, "_get_response", side_effect=_canned_get_response(get_responses)
+        ) as mock_get:
             status = client.get_status()
 
         assert status.light == LightMode.OFF
@@ -1012,7 +1071,9 @@ class TestStatusPolling:
             Resource.MODE: {f"{SAMSUNG_PREFIX}options": ["Volume_100"]},
             Resource.LIGHT: {"mode": "Off"},
         }
-        with patch.object(client, "_get", side_effect=get_responses.get) as mock_get:
+        with patch.object(
+            client, "_get_response", side_effect=_canned_get_response(get_responses)
+        ) as mock_get:
             status = client.get_status()
 
         assert status.light == LightMode.OFF
@@ -1023,11 +1084,15 @@ class TestStatusPolling:
         """A failed mode poll does not fall back to the /light/vs/0 stub."""
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
         first = {Resource.MODE: {f"{SAMSUNG_PREFIX}options": ["Light_On"]}}
-        with patch.object(client, "_get", side_effect=first.get):
+        with patch.object(
+            client, "_get_response", side_effect=_canned_get_response(first)
+        ):
             client.get_status()
 
         second = {Resource.LIGHT: {}}
-        with patch.object(client, "_get", side_effect=second.get) as mock_get:
+        with patch.object(
+            client, "_get_response", side_effect=_canned_get_response(second)
+        ) as mock_get:
             client.get_status()
 
         requested = [c.args[0] for c in mock_get.call_args_list]
@@ -1072,7 +1137,9 @@ class TestSetHvacMode:
         """Poll the given responses in order, set the mode, return the written modes."""
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
         for responses in polls:
-            with patch.object(client, "_get", side_effect=responses.get):
+            with patch.object(
+                client, "_get_response", side_effect=_canned_get_response(responses)
+            ):
                 client.get_status()
 
         with patch.object(client, "_post", return_value=True) as mock_post:
@@ -1223,6 +1290,90 @@ class TestPostValidation:
             assert client._post(Resource.POWER, {"power": "On"}) is False
 
 
+class TestSetTargetTemperature:
+    """Tests for the resource and payload set_target_temperature writes."""
+
+    def _client_after_polls(self, *responses: dict) -> SamsungACClient:
+        """Create a client and run get_status once per canned response set."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        for get_responses in responses:
+            with patch.object(
+                client,
+                "_get_response",
+                side_effect=_canned_get_response(get_responses),
+            ):
+                client.get_status()
+
+        return client
+
+    def _current(self, response: dict | tuple | None) -> dict:
+        """Build responses where temperature/current/0 answers as given."""
+        return {Resource.TEMPERATURE_CURRENT: response}
+
+    def _written(self, client: SamsungACClient, temp: float) -> tuple:
+        """Set the temperature and return the resource and payload written."""
+        with patch.object(client, "_post", return_value=True) as mock_post:
+            assert client.set_target_temperature(temp) is True
+
+        return mock_post.call_args.args
+
+    def test_items_written_when_current_not_found(self) -> None:
+        """The temperature is written to temperatures/vs/0 when current is 4.04."""
+        client = self._client_after_polls(self._current(("4.04", None)))
+        assert self._written(client, 24) == (
+            Resource.TEMPERATURES,
+            {
+                f"{SAMSUNG_PREFIX}items": [
+                    {f"{SAMSUNG_PREFIX}id": "0", f"{SAMSUNG_PREFIX}desired": "24.0"},
+                ],
+            },
+        )
+
+    @pytest.mark.parametrize(
+        "polls",
+        [
+            (),
+            ({Resource.TEMPERATURE_CURRENT: {"temperature": 22.0}},),
+            ({Resource.TEMPERATURE_CURRENT: None},),
+            (
+                {Resource.TEMPERATURE_CURRENT: ("4.04", None)},
+                {Resource.TEMPERATURE_CURRENT: {"temperature": 22.0}},
+            ),
+            (
+                {Resource.TEMPERATURE_CURRENT: ("4.04", None)},
+                {Resource.TEMPERATURE_CURRENT: {}},
+            ),
+            (
+                {Resource.TEMPERATURE_CURRENT: ("4.04", None)},
+                {Resource.TEMPERATURE_CURRENT: ("2.05", None)},
+            ),
+        ],
+        ids=[
+            "before_poll",
+            "current_answers",
+            "current_fails",
+            "current_returns",
+            "current_returns_empty",
+            "current_returns_undecodable",
+        ],
+    )
+    def test_desired_written(self, polls: tuple[dict, ...]) -> None:
+        """The temperature goes to temperature/desired/0 unless current is 4.04."""
+        client = self._client_after_polls(*polls)
+        assert self._written(client, 24.0) == (
+            Resource.TEMPERATURE_DESIRED,
+            {"temperature": 24.0},
+        )
+
+    def test_failed_current_poll_keeps_items(self) -> None:
+        """A failed current poll after a 4.04 keeps writing to temperatures/vs/0."""
+        client = self._client_after_polls(
+            self._current(("4.04", None)), self._current(None)
+        )
+        resource, _ = self._written(client, 24.0)
+        assert resource == Resource.TEMPERATURES
+
+
 class TestSetSwingMode:
     """Tests for the resource and payload set_swing_mode writes."""
 
@@ -1230,7 +1381,9 @@ class TestSetSwingMode:
         """Create a client and run get_status once per canned response set."""
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
         for get_responses in responses:
-            with patch.object(client, "_get", side_effect=get_responses.get):
+            with patch.object(
+                client, "_get_response", side_effect=_canned_get_response(get_responses)
+            ):
                 client.get_status()
 
         return client
@@ -1342,7 +1495,9 @@ class TestSetLight:
         """Create a client and run get_status once per canned response set."""
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
         for get_responses in responses:
-            with patch.object(client, "_get", side_effect=get_responses.get):
+            with patch.object(
+                client, "_get_response", side_effect=_canned_get_response(get_responses)
+            ):
                 client.get_status()
 
         return client
@@ -1688,6 +1843,32 @@ class TestTokenValidation:
 
 class TestGetWrapper:
     """Tests for _get convenience wrapper."""
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            (("2.05", {"power": "On"}), ("2.05", {"power": "On"})),
+            (("4.04", None), ("4.04", None)),
+            (("2.05", [1, 2]), ("2.05", None)),
+        ],
+    )
+    def test_get_response_returns_code(
+        self, reply: tuple, expected: tuple[str | None, dict | None]
+    ) -> None:
+        """_get_response returns the response code with the dict payload or None."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        with patch.object(client, "_request_locked", return_value=reply):
+            assert client._get_response(Resource.POWER) == expected
+
+    def test_get_response_request_error_has_no_code(self) -> None:
+        """_get_response returns no code when the request fails."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        with patch.object(
+            client,
+            "_request_locked",
+            side_effect=SamsungACRequestError("no response"),
+        ):
+            assert client._get_response(Resource.POWER) == (None, None)
 
     def test_get_success_returns_dict(self) -> None:
         """Successful GET returns the dict payload."""

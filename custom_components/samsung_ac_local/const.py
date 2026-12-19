@@ -29,6 +29,9 @@ SAMSUNG_PREFIX = "x.com.samsung.da."
 COAP_GET = 1
 COAP_POST = 2
 
+# CoAP response code for a resource the AC does not have
+COAP_NOT_FOUND = "4.04"
+
 # CoAP content format identifier for CBOR
 COAP_FORMAT_CBOR = 60
 
