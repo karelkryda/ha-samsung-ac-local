@@ -5,6 +5,7 @@ Wraps the blocking SamsungACClient.get_status() call in an executor job
 and provides the ACStatus dataclass to all subscribed entities.
 """
 
+import time
 from dataclasses import replace
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
     from homeassistant.core import HomeAssistant
 
 DEFAULT_POLL_INTERVAL = 30
+# How long a value set from HA wins over what the AC still reports
+COMMAND_HOLD_SECONDS = 15
 
 
 class SamsungACCoordinator(DataUpdateCoordinator[ACStatus]):
@@ -57,6 +60,7 @@ class SamsungACCoordinator(DataUpdateCoordinator[ACStatus]):
             always_update=False,
         )
         self.client = client
+        self._pending: dict[str, tuple[Any, float]] = {}
 
     @callback
     def async_update_optimistic(self, **kwargs: Any) -> None:
@@ -71,12 +75,36 @@ class SamsungACCoordinator(DataUpdateCoordinator[ACStatus]):
             **kwargs: ACStatus field names and their new values.
 
         """
+        expiry = time.monotonic() + COMMAND_HOLD_SECONDS
+        for field, value in kwargs.items():
+            self._pending[field] = (value, expiry)
+
         self.async_set_updated_data(replace(self.data, **kwargs))
+
+    def _apply_pending(self, status: ACStatus) -> ACStatus:
+        """
+        Keep recently commanded values over stale readings from the AC.
+
+        The AC takes a few seconds to apply a command, and a poll that was
+        already in flight can return the old value. Without this the entity
+        would jump back and only change again on a later poll.
+        """
+        now = time.monotonic()
+        hold: dict[str, Any] = {}
+        for field, (value, expiry) in list(self._pending.items()):
+            if expiry <= now or getattr(status, field) == value:
+                del self._pending[field]
+            else:
+                hold[field] = value
+
+        return replace(status, **hold) if hold else status
 
     async def _async_update_data(self) -> ACStatus:
         """Fetch AC status via the blocking DTLS client."""
         try:
-            return await self.hass.async_add_executor_job(self.client.get_status)
+            status = await self.hass.async_add_executor_job(self.client.get_status)
         except (SamsungACConnectionError, SamsungACRequestError) as err:
             msg = f"Error communicating with AC: {err}"
             raise UpdateFailed(msg) from err
+
+        return self._apply_pending(status)

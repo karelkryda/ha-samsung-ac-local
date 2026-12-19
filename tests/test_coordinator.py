@@ -1,5 +1,7 @@
 """Tests for the Samsung AC Local coordinator."""
 
+import time
+from dataclasses import replace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -13,6 +15,7 @@ from custom_components.samsung_ac_local.api import (
 )
 from custom_components.samsung_ac_local.const import FanMode, Power
 from custom_components.samsung_ac_local.coordinator import (
+    COMMAND_HOLD_SECONDS,
     DEFAULT_POLL_INTERVAL,
     SamsungACCoordinator,
 )
@@ -119,3 +122,64 @@ async def test_coordinator_name(
 ) -> None:
     """Coordinator name includes the client host."""
     assert mock_client.host in coordinator.name
+
+
+async def test_recent_command_wins_over_stale_poll(
+    hass: HomeAssistant,
+    coordinator: SamsungACCoordinator,
+    mock_status: ACStatus,
+) -> None:
+    """A poll that still reports the old value does not undo a recent command."""
+    coordinator.async_set_updated_data(mock_status)
+    coordinator.async_update_optimistic(fan_mode=FanMode.LOW)
+
+    stale = replace(mock_status, fan_mode=FanMode.AUTO)
+    with patch.object(hass, "async_add_executor_job", AsyncMock(return_value=stale)):
+        result = await coordinator._async_update_data()
+
+    assert result.fan_mode is FanMode.LOW
+
+
+async def test_command_hold_ends_when_the_ac_confirms(
+    hass: HomeAssistant,
+    coordinator: SamsungACCoordinator,
+    mock_status: ACStatus,
+) -> None:
+    """Once the AC reports the commanded value, later changes are not held back."""
+    coordinator.async_set_updated_data(mock_status)
+    coordinator.async_update_optimistic(fan_mode=FanMode.LOW)
+
+    confirmed = replace(mock_status, fan_mode=FanMode.LOW)
+    changed = replace(mock_status, fan_mode=FanMode.HIGH)
+    with patch.object(
+        hass,
+        "async_add_executor_job",
+        AsyncMock(side_effect=[confirmed, changed]),
+    ):
+        await coordinator._async_update_data()
+        result = await coordinator._async_update_data()
+
+    assert result.fan_mode is FanMode.HIGH
+
+
+async def test_command_hold_expires(
+    hass: HomeAssistant,
+    coordinator: SamsungACCoordinator,
+    mock_status: ACStatus,
+) -> None:
+    """After the hold time the AC's own value is used again."""
+    coordinator.async_set_updated_data(mock_status)
+    coordinator.async_update_optimistic(fan_mode=FanMode.LOW)
+
+    later = time.monotonic() + COMMAND_HOLD_SECONDS + 1
+    stale = replace(mock_status, fan_mode=FanMode.AUTO)
+    with (
+        patch.object(hass, "async_add_executor_job", AsyncMock(return_value=stale)),
+        patch(
+            "custom_components.samsung_ac_local.coordinator.time.monotonic",
+            return_value=later,
+        ),
+    ):
+        result = await coordinator._async_update_data()
+
+    assert result.fan_mode is FanMode.AUTO
