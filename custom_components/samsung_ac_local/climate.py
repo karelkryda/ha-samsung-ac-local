@@ -105,6 +105,9 @@ class SamsungACClimateEntity(CoordinatorEntity[SamsungACCoordinator], ClimateEnt
     _attr_has_entity_name = True
     _attr_name = None
     _attr_hvac_mode = None
+    _attr_fan_mode = None
+    _attr_swing_mode = None
+    _attr_preset_mode = None
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE

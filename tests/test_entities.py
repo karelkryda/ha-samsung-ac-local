@@ -129,6 +129,25 @@ class TestClimateState:
         assert state is not None
         assert state.state == STATE_UNKNOWN
 
+    async def test_missing_fan_swing_and_preset_adds_entity(
+        self,
+        hass: HomeAssistant,
+        mock_client: MagicMock,
+        mock_status: ACStatus,
+    ) -> None:
+        """A unit without fan, swing and preset modes is added with them unset."""
+        mock_client.get_status.return_value = replace(
+            mock_status, fan_mode=None, swing_mode=None, convenient_mode=None
+        )
+        await _async_setup_integration(hass, mock_client)
+        entity_id = _get_entity_id(hass, "climate", f"{DEVICE_ID}_climate")
+        state = hass.states.get(entity_id)
+        assert state is not None
+        assert state.state == HVACMode.COOL
+        assert state.attributes["fan_mode"] is None
+        assert state.attributes["swing_mode"] is None
+        assert state.attributes["preset_mode"] is None
+
     async def test_power_on_unknown_mode_clears_off(
         self,
         hass: HomeAssistant,
