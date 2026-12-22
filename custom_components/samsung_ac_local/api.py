@@ -176,8 +176,10 @@ class SamsungACClient:
     _timeout: float = 10.0
     # Per-response wait time for CoAP replies (~50-100ms typical)
     _recv_timeout: float = 3.0
-    # Receive attempts per request before declaring failure
+    # Receive timeouts per request before declaring failure
     _max_retries: int = 2
+    # Stale, duplicated or short frames discarded per request before giving up
+    _max_stale_frames: int = 16
 
     def __init__(
         self,
@@ -218,6 +220,9 @@ class SamsungACClient:
         # Whether the AC has no temperature/current/0 and keeps temperatures
         # only in temperatures/vs/0
         self._temperature_in_items = False
+
+        # Last supported modes the AC reported, kept when a mode read fails
+        self._supported_modes: list[HvacMode] = []
 
     @property
     def host(self) -> str:
@@ -763,6 +768,7 @@ class SamsungACClient:
         for attempt in range(2):
             try:
                 self._ensure_connected()
+                self._drain_pending()
                 msg = self._build_message(method, path, payload)
                 self._active_conn.send(msg)
                 return self._receive_response()
@@ -782,19 +788,47 @@ class SamsungACClient:
         # Unreachable but satisfies type checkers
         return None, None
 
+    def _drain_pending(self) -> None:
+        """Discard frames left over from earlier requests, without blocking."""
+        for _ in range(self._max_stale_frames):
+            ready, _, _ = select.select([self._active_sock], [], [], 0)
+            if not ready:
+                return
+
+            try:
+                data = self._active_conn.recv(4096)
+            except SSL.WantReadError:
+                return
+
+            LOGGER.debug("Discarding pending frame (%d bytes)", len(data))
+
     def _receive_response(self) -> tuple[str, dict | None]:
-        """Wait for a CoAP response within the retry/timeout budget."""
+        """
+        Wait for the CoAP response that matches the last request.
+
+        Only timeouts count as attempts. Late, duplicated and short frames are
+        discarded and have their own limit, because the matching response can
+        be right behind them.
+        """
         expected_token = self._mid & 0xFF
         # CoAP header is 4 bytes + 1 byte token (TKL=1)
         token_offset = 4
         min_response_len = token_offset + 1
 
-        for _ in range(self._max_retries):
+        timeouts = 0
+        discarded = 0
+        while timeouts < self._max_retries and discarded < self._max_stale_frames:
             ready, _, _ = select.select([self._active_sock], [], [], self._recv_timeout)
             if not ready:
+                timeouts += 1
                 continue
 
-            data = self._active_conn.recv(4096)
+            try:
+                data = self._active_conn.recv(4096)
+            except SSL.WantReadError:
+                # The datagram carried no application data
+                discarded += 1
+                continue
 
             # Validate token matches our request
             if len(data) < min_response_len or data[token_offset] != expected_token:
@@ -805,11 +839,15 @@ class SamsungACClient:
                     if len(data) > token_offset
                     else "short",
                 )
+                discarded += 1
                 continue
 
             return self._parse_response(data)
 
-        msg = f"No response after {self._max_retries} attempts"
+        msg = (
+            f"No response after {self._max_retries} attempts "
+            f"({timeouts} timeouts, {discarded} frames discarded)"
+        )
         raise SamsungACRequestError(msg)
 
     # --- Convenience wrappers (private) ---
@@ -885,6 +923,8 @@ class SamsungACClient:
             status.operation_count = _to_int(data.get("operationNumber"))
 
     def _poll_mode(self, status: ACStatus) -> None:
+        status.supported_modes = self._supported_modes.copy()
+
         data = self._get(Resource.MODE)
         if not data:
             return
@@ -905,7 +945,8 @@ class SamsungACClient:
             self._fan_only_is_wind = (
                 HVAC_MODE_WIND in supported and HvacMode.FAN not in supported
             )
-            status.supported_modes = _parse_hvac_mode_list(supported)
+            self._supported_modes = _parse_hvac_mode_list(supported)
+            status.supported_modes = self._supported_modes.copy()
 
         # Parse options array for embedded values
         options = _samsung_val(data, "options")
