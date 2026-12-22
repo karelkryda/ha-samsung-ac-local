@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import cbor2
 import pytest
+from OpenSSL import SSL
 
 from custom_components.samsung_ac_local.api import (
     ACStatus,
@@ -755,6 +756,35 @@ class TestStatusPolling:
             }
         )
         assert status.supported_modes == [HvacMode.FAN, HvacMode.COOL]
+
+    def test_failed_mode_poll_keeps_supported_modes(self) -> None:
+        """Supported modes survive a failed mode read, the current mode does not."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        mode_data = {
+            "workingMode": "Cool",
+            f"{SAMSUNG_PREFIX}supportedModes": ["Auto", "Cool"],
+        }
+        with patch.object(
+            client,
+            "_get_response",
+            side_effect=_canned_get_response({Resource.MODE: mode_data}),
+        ):
+            first = client.get_status()
+
+        # A consumer changing its status must not alter the remembered modes
+        first.supported_modes.clear()
+
+        with patch.object(
+            client, "_get_response", side_effect=_canned_get_response({})
+        ):
+            second = client.get_status()
+
+        assert second.hvac_mode is None
+        assert second.supported_modes == [HvacMode.AUTO, HvacMode.COOL]
+
+    def test_supported_modes_empty_without_mode_read(self) -> None:
+        """Supported modes are empty when the mode was never read."""
+        assert self._poll({}).supported_modes == []
 
     def test_temperature_polling(self) -> None:
         """Current and target temperatures are populated."""
@@ -1839,6 +1869,141 @@ class TestTokenValidation:
 
         code, _ = client._receive_response()
         assert code == "2.05"
+
+
+class TestStaleFrames:
+    """Tests for discarding late, duplicated and short CoAP frames."""
+
+    SHORT_FRAME = bytes([0x61, 0x45, 0x00, 0x01])
+
+    @staticmethod
+    def _frame(token: int) -> bytes:
+        """Build a 2.05 response without payload for the given token."""
+        return bytes([0x61, (2 << 5) | 5, 0x00, token, token])
+
+    @staticmethod
+    def _client(mid: int) -> tuple[SamsungACClient, MagicMock]:
+        """Return a client with a mocked connection, and that connection."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        client._mid = mid
+        client._conn = conn = MagicMock()
+        client._sock = MagicMock()
+        return client, conn
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_stale_frames_do_not_use_attempts(self, mock_select: MagicMock) -> None:
+        """More stale frames than attempts still reach the matching response."""
+        client, conn = self._client(0x52)
+        conn.recv.side_effect = [
+            self._frame(0x40),
+            self._frame(0x40),
+            self.SHORT_FRAME,
+            self._frame(0x50),
+            self._frame(0x52),
+        ]
+        mock_select.return_value = ([client._sock], [], [])
+
+        code, _ = client._receive_response()
+
+        assert code == "2.05"
+        assert conn.recv.call_count == 5
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_want_read_does_not_use_attempts(self, mock_select: MagicMock) -> None:
+        """Datagrams without application data are skipped."""
+        client, conn = self._client(0x52)
+        conn.recv.side_effect = [
+            SSL.WantReadError,
+            SSL.WantReadError,
+            SSL.WantReadError,
+            self._frame(0x52),
+        ]
+        mock_select.return_value = ([client._sock], [], [])
+
+        code, _ = client._receive_response()
+
+        assert code == "2.05"
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_only_timeouts_count_as_attempts(self, mock_select: MagicMock) -> None:
+        """The request fails on the second timeout, not on the stale frames."""
+        client, conn = self._client(0x52)
+        conn.recv.side_effect = [self._frame(0x40), self._frame(0x50)]
+        ready = ([client._sock], [], [])
+        timeout = ([], [], [])
+        mock_select.side_effect = [ready, timeout, ready, timeout]
+
+        with pytest.raises(
+            SamsungACRequestError,
+            match=r"^No response after 2 attempts \(2 timeouts, 2 frames discarded\)$",
+        ):
+            client._receive_response()
+
+        assert mock_select.call_count == 4
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_stale_frame_limit_raises(self, mock_select: MagicMock) -> None:
+        """An endless run of stale frames ends at the limit."""
+        client, conn = self._client(0x52)
+        conn.recv.return_value = self._frame(0x40)
+        mock_select.return_value = ([client._sock], [], [])
+
+        with pytest.raises(
+            SamsungACRequestError, match=r"0 timeouts, 16 frames discarded"
+        ):
+            client._receive_response()
+
+        assert conn.recv.call_count == client._max_stale_frames
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_drain_discards_pending_without_blocking(
+        self, mock_select: MagicMock
+    ) -> None:
+        """Pending frames are read until the socket is empty, with timeout 0."""
+        client, conn = self._client(0x52)
+        conn.recv.side_effect = [self._frame(0x40), self.SHORT_FRAME]
+        ready = ([client._sock], [], [])
+        mock_select.side_effect = [ready, ready, ([], [], [])]
+
+        client._drain_pending()
+
+        assert conn.recv.call_count == 2
+        assert [call.args[3] for call in mock_select.call_args_list] == [0, 0, 0]
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_drain_stops_at_limit(self, mock_select: MagicMock) -> None:
+        """Draining a socket that never empties ends at the limit."""
+        client, conn = self._client(0x52)
+        conn.recv.return_value = self._frame(0x40)
+        mock_select.return_value = ([client._sock], [], [])
+
+        client._drain_pending()
+
+        assert conn.recv.call_count == client._max_stale_frames
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_drain_returns_on_want_read(self, mock_select: MagicMock) -> None:
+        """Draining ends when a datagram carries no application data."""
+        client, conn = self._client(0x52)
+        conn.recv.side_effect = SSL.WantReadError
+        mock_select.return_value = ([client._sock], [], [])
+
+        client._drain_pending()
+
+        conn.recv.assert_called_once()
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_request_drains_before_sending(self, mock_select: MagicMock) -> None:
+        """A request empties the socket before it sends."""
+        client, conn = self._client(0x51)
+        conn.recv.side_effect = [self._frame(0x50), self._frame(0x52)]
+        ready = ([client._sock], [], [])
+        mock_select.side_effect = [ready, ([], [], []), ready]
+
+        code, _ = client._request_locked(COAP_GET, "power/vs/0")
+
+        assert code == "2.05"
+        assert [call[0] for call in conn.method_calls] == ["recv", "send", "recv"]
 
 
 class TestGetWrapper:
