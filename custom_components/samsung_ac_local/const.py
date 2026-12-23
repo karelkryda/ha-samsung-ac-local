@@ -42,6 +42,35 @@ COAP_OPTION_EXT_TWO_BYTE = 14
 # CoAP payload marker byte (separates options from payload)
 COAP_PAYLOAD_MARKER = 0xFF
 
+# TLS 1.2 version word for CoAP-over-TCP (RFC 8323) units (OpenSSL TLS1_2_VERSION).
+TLS1_2_VERSION = 0x0303
+
+# Cipher Samsung OCF TCP units negotiate (EC client certificate).
+TCP_CIPHER = b"ECDHE-ECDSA-AES128-GCM-SHA256"
+
+# The TCP OCF port is kernel-assigned and changes on power cycle, and plaintext
+# CoAP discovery is unavailable on these units, so it is found by a bounded scan.
+TCP_SCAN_MIN_PORT = 1
+TCP_SCAN_MAX_PORT = 65535
+TCP_SCAN_TIMEOUT = 0.3
+# Kept modest on purpose: high concurrency trips SYN-flood protection on some
+# routers/CPEs, which then drops the real port's SYN and the scan finds nothing.
+# On such networks, configure the TCP port explicitly instead of relying on this.
+TCP_SCAN_WORKERS = 128
+TCP_SCAN_ATTEMPTS = 2
+
+# DTLS handshake wait when auto-probing (shorter than a committed connection,
+# so a TCP-only unit falls through to TCP discovery quickly).
+DTLS_PROBE_TIMEOUT = 5.0
+
+
+class TransportMode(StrEnum):
+    """Secure transport used to reach the AC."""
+
+    AUTO = "auto"
+    DTLS = "dtls"
+    TCP = "tcp"
+
 
 class Resource(StrEnum):
     """

@@ -12,8 +12,8 @@ from homeassistant.exceptions import ConfigEntryNotReady
 
 from .api import SamsungACClient, SamsungACConnectionError
 from .cert import CERT_PEM, KEY_PEM
-from .config_flow import CONF_HOST, CONF_POLL_INTERVAL
-from .const import LOGGER
+from .config_flow import CONF_HOST, CONF_POLL_INTERVAL, CONF_PORT, CONF_TRANSPORT
+from .const import LOGGER, TransportMode
 from .coordinator import DEFAULT_POLL_INTERVAL, SamsungACCoordinator
 from .data import SamsungACConfigEntry, SamsungACData
 
@@ -38,7 +38,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: SamsungACConfigEntry) ->
     fetches device info, and starts the polling coordinator.
     """
     host = entry.data[CONF_HOST]
-    client = SamsungACClient(host, CERT_PEM, KEY_PEM)
+    transport = TransportMode(entry.data.get(CONF_TRANSPORT, TransportMode.AUTO))
+    port = entry.data.get(CONF_PORT)
+    client = SamsungACClient(host, CERT_PEM, KEY_PEM, transport, port)
     try:
         await hass.async_add_executor_job(client.connect)
     except SamsungACConnectionError as err:

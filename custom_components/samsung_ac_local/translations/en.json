@@ -5,7 +5,9 @@
         "title": "Samsung AC Local",
         "description": "Set up local control of your Samsung air conditioner. The AC must be paired with SmartThings and on the same network as Home Assistant.",
         "data": {
-          "host": "AC IP address"
+          "host": "AC IP address",
+          "transport": "Transport (auto detects DTLS or TCP)",
+          "port": "Port (optional; leave blank to auto-detect)"
         }
       }
     },

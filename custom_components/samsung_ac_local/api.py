@@ -1,36 +1,23 @@
 """
-Samsung AC local DTLS/CoAP client.
+Samsung AC local CoAP client.
 
-Provides a blocking, thread-safe DTLS client for Samsung OCF air conditioners.
-Uses pyOpenSSL for DTLS transport and CBOR for CoAP payload encoding.
+Provides a blocking, thread-safe client for Samsung OCF air conditioners over
+either DTLS/UDP or TLS/TCP (see ``transport.py``), with CBOR CoAP payloads.
 
 The integration calls all public methods via ``hass.async_add_executor_job``
-since the underlying UDP/DTLS I/O is synchronous.
+since the underlying I/O is synchronous.
 """
 
 import contextlib
-import select
-import socket
-import struct
 import threading
-import time
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
-import cbor2
-from OpenSSL import SSL, crypto
-
 from .const import (
-    COAP_FORMAT_CBOR,
     COAP_GET,
     COAP_NOT_FOUND,
-    COAP_OPTION_EXT_THRESHOLD,
-    COAP_OPTION_EXT_TWO_BYTE,
-    COAP_PAYLOAD_MARKER,
     COAP_POST,
-    DTLS1_2_VERSION,
-    DTLS_PORT,
     FAN_INDEX_TO_MODE,
     FAN_MODE_TO_INDEX,
     HVAC_MODE_WIND,
@@ -51,6 +38,14 @@ from .const import (
     Resource,
     SwingMode,
     TemperatureUnit,
+    TransportMode,
+)
+from .transport import (
+    AutoTransport,
+    CoapTransport,
+    SamsungACConnectionError,
+    SamsungACRequestError,
+    create_transport,
 )
 
 # The Light mode option is inverted relative to the panel state
@@ -69,14 +64,6 @@ _SWING_TO_OSCILLATION: dict[SwingMode, tuple[Oscillation, Oscillation]] = {
 _OSCILLATION_TO_SWING: dict[tuple[Oscillation, Oscillation], SwingMode] = {
     v: k for k, v in _SWING_TO_OSCILLATION.items()
 }
-
-
-class SamsungACConnectionError(Exception):
-    """Raised when the DTLS connection cannot be established."""
-
-
-class SamsungACRequestError(Exception):
-    """Raised when a CoAP request fails or receives no response."""
 
 
 @dataclass
@@ -163,28 +150,22 @@ class DeviceInfo:
 
 class SamsungACClient:
     """
-    DTLS/CoAP client for Samsung OCF air conditioners.
+    CoAP client for Samsung OCF air conditioners.
 
-    Maintains a persistent DTLS connection for fast command execution
-    (approximately 50ms per request after the initial 4-5s handshake).
+    Maintains a persistent secure connection (DTLS/UDP or TLS/TCP, chosen by
+    ``transport``) for fast command execution after the initial handshake.
     Automatically reconnects on connection loss.
 
     All public methods are blocking and thread-safe.
     """
-
-    # DTLS handshake timeout (AC takes ~4-5s)
-    _timeout: float = 10.0
-    # Per-response wait time for CoAP replies (~50-100ms typical)
-    _recv_timeout: float = 3.0
-    # Receive attempts per request before declaring failure
-    _max_retries: int = 2
 
     def __init__(
         self,
         host: str,
         cert_pem: str,
         key_pem: str,
-        port: int = DTLS_PORT,
+        transport: TransportMode = TransportMode.AUTO,
+        port: int | None = None,
     ) -> None:
         """
         Initialize the client.
@@ -193,17 +174,14 @@ class SamsungACClient:
             host: AC IP address on the local network.
             cert_pem: Client certificate in PEM format.
             key_pem: Client EC private key in PEM format (no passphrase).
-            port: AC DTLS port (default 49154).
+            transport: Which secure transport to use (auto/dtls/tcp).
+            port: Explicit port, or None to use the default / discover.
 
         """
         self._host = host
-        self._port = port
-        self._cert_pem = cert_pem
-        self._key_pem = key_pem
-
-        self._conn: SSL.Connection | None = None
-        self._sock: socket.socket | None = None
-        self._mid: int = 0
+        self._transport: CoapTransport = create_transport(
+            host, cert_pem, key_pem, transport, port
+        )
         self._lock = threading.Lock()
 
         # Whether the AC names fan-only mode Wind, read from supportedModes
@@ -226,24 +204,37 @@ class SamsungACClient:
 
     @property
     def connected(self) -> bool:
-        """Return True if the DTLS connection is active."""
-        return self._conn is not None
+        """Return True if the secure connection is active."""
+        return self._transport.connected
+
+    @property
+    def port(self) -> int | None:
+        """Return the resolved port (available after connect)."""
+        return self._transport.port
+
+    @property
+    def resolved_transport(self) -> TransportMode:
+        """The concrete transport in use (resolves ``auto`` after connect)."""
+        transport = self._transport
+        if isinstance(transport, AutoTransport) and transport.resolved_mode:
+            return transport.resolved_mode
+        return transport.mode
 
     def connect(self) -> None:
         """
-        Establish the DTLS connection.
+        Establish the secure connection.
 
         Raises:
             SamsungACConnectionError: If the handshake fails or times out.
 
         """
         with self._lock:
-            self._connect_locked()
+            self._transport.connect()
 
     def disconnect(self) -> None:
-        """Close the DTLS connection gracefully."""
+        """Close the secure connection gracefully."""
         with self._lock:
-            self._disconnect_locked()
+            self._transport.close()
 
     def get_status(self) -> ACStatus:
         """
@@ -552,202 +543,11 @@ class SamsungACClient:
         with self._lock:
             return self._request_locked(COAP_POST, path, payload)
 
-    # --- Connection management (private, caller must hold lock) ---
-    def _connect_locked(self) -> None:
-        """Establish the DTLS connection."""
-        self._disconnect_locked()
-
-        ctx = SSL.Context(SSL.DTLS_CLIENT_METHOD)
-        ctx.use_certificate(
-            crypto.load_certificate(crypto.FILETYPE_PEM, self._cert_pem.encode())
-        )
-        ctx.use_privatekey(
-            crypto.load_privatekey(crypto.FILETYPE_PEM, self._key_pem.encode())
-        )
-        ctx.set_verify(SSL.VERIFY_NONE, _noop_verify)
-        ctx.set_max_proto_version(DTLS1_2_VERSION)
-
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(self._recv_timeout)
-        sock.connect((self._host, self._port))
-
-        conn = SSL.Connection(ctx, sock)
-        conn.set_connect_state()
-
-        t_start = time.monotonic()
-        handshake_done = self._perform_handshake(conn, sock)
-        if not handshake_done:
-            sock.close()
-            msg = f"DTLS handshake to {self._host}:{self._port} timed out"
-            raise SamsungACConnectionError(msg)
-
-        self._conn = conn
-        self._sock = sock
-        elapsed = time.monotonic() - t_start
-        LOGGER.debug(
-            "DTLS connected to %s:%d in %.1fs", self._host, self._port, elapsed
-        )
-
-    def _perform_handshake(self, conn: SSL.Connection, sock: socket.socket) -> bool:
-        """
-        Run the DTLS handshake with timeout and retry logic.
-
-        Returns True on success, False on timeout.
-        Raises SamsungACConnectionError on protocol errors.
-        """
-        deadline = time.monotonic() + self._timeout
-        while time.monotonic() < deadline:
-            try:
-                conn.do_handshake()
-            except SSL.WantReadError:
-                select.select([sock], [], [], self._recv_timeout)
-                continue
-            except TimeoutError:
-                continue
-            except SSL.Error as err:
-                msg = f"DTLS handshake to {self._host}:{self._port} failed: {err}"
-                raise SamsungACConnectionError(msg) from err
-            else:
-                return True
-
-        return False
-
-    def _disconnect_locked(self) -> None:
-        """Close the DTLS connection and release the socket."""
-        if self._conn is not None:
-            with contextlib.suppress(SSL.Error, OSError):
-                self._conn.shutdown()
-
-            self._conn = None
-
-        if self._sock is not None:
-            with contextlib.suppress(OSError):
-                self._sock.close()
-
-            self._sock = None
-            LOGGER.debug("DTLS disconnected from %s", self._host)
-
+    # --- CoAP request (private, caller must hold lock) ---
     def _ensure_connected(self) -> None:
-        """Connect if no active connection exists."""
-        if self._conn is None:
-            self._connect_locked()
-
-    @property
-    def _active_conn(self) -> SSL.Connection:
-        """Return the connection, raising if not connected."""
-        conn = self._conn
-        if conn is None:
-            msg = "Not connected"
-            raise SamsungACConnectionError(msg)
-
-        return conn
-
-    @property
-    def _active_sock(self) -> socket.socket:
-        """Return the socket, raising if not connected."""
-        sock = self._sock
-        if sock is None:
-            msg = "Not connected"
-            raise SamsungACConnectionError(msg)
-
-        return sock
-
-    # --- CoAP protocol (private) ---
-    def _build_message(
-        self,
-        method: int,
-        path: str,
-        payload: dict | None = None,
-    ) -> bytes:
-        """Build a CoAP confirmable message with URI-Path options."""
-        self._mid = (self._mid + 1) & 0xFFFF
-        token = bytes([self._mid & 0xFF])
-        # Ver=1, Type=CON, TKL=1
-        msg = bytes([0x41, method]) + struct.pack("!H", self._mid) + token
-
-        prev_option = 0
-        for segment in path.split("/"):
-            delta = 11 - prev_option
-            prev_option = 11
-            seg_len = len(segment)
-            if seg_len < COAP_OPTION_EXT_THRESHOLD:
-                msg += bytes([(delta << 4) | seg_len])
-            else:
-                msg += bytes([(delta << 4) | 13, seg_len - 13])
-
-            msg += segment.encode()
-
-        if payload is not None:
-            delta = 12 - prev_option
-            msg += bytes([(delta << 4) | 1, COAP_FORMAT_CBOR])
-            msg += b"\xff" + cbor2.dumps(payload)
-
-        return msg
-
-    def _parse_response(self, data: bytes) -> tuple[str, dict | None]:
-        """Extract the response code and optional CBOR payload."""
-        code = f"{(data[1] >> 5) & 7}.{data[1] & 0x1F:02d}"
-        payload = None
-        payload_start = self._find_payload_offset(data)
-        if payload_start is not None:
-            raw = data[payload_start:]
-            try:
-                payload = cbor2.loads(raw)
-            except (cbor2.CBORDecodeError, ValueError) as err:
-                LOGGER.debug(
-                    "Undecodable CBOR response (%s, raw=%s)", err, raw[:64].hex()
-                )
-
-            if payload is not None and not isinstance(payload, dict):
-                LOGGER.debug(
-                    "Non-dict CBOR response (type=%s, raw=%s)",
-                    type(payload).__name__,
-                    raw[:64].hex(),
-                )
-
-        return code, payload
-
-    @staticmethod
-    def _find_payload_offset(data: bytes) -> int | None:
-        """
-        Walk CoAP options to find the payload start position.
-
-        Returns the byte offset of the payload (after the 0xFF marker),
-        or None if there is no payload.
-        """
-        # Header (4 bytes) + token (TKL from header byte 0)
-        tkl = data[0] & 0x0F
-        pos = 4 + tkl
-        while pos < len(data):
-            # 0xFF marks the payload boundary
-            if data[pos] == COAP_PAYLOAD_MARKER:
-                return pos + 1
-
-            # Parse option delta and length from first byte
-            delta = (data[pos] >> 4) & 0x0F
-            length = data[pos] & 0x0F
-            pos += 1
-
-            # Extended delta
-            if delta == COAP_OPTION_EXT_THRESHOLD:
-                delta = data[pos] + COAP_OPTION_EXT_THRESHOLD
-                pos += 1
-            elif delta == COAP_OPTION_EXT_TWO_BYTE:
-                delta = int.from_bytes(data[pos : pos + 2]) + 269
-                pos += 2
-
-            # Extended length
-            if length == COAP_OPTION_EXT_THRESHOLD:
-                length = data[pos] + COAP_OPTION_EXT_THRESHOLD
-                pos += 1
-            elif length == COAP_OPTION_EXT_TWO_BYTE:
-                length = int.from_bytes(data[pos : pos + 2]) + 269
-                pos += 2
-
-            # Skip option value
-            pos += length
-
-        return None
+        """Connect the transport if the secure channel is down."""
+        if not self._transport.connected:
+            self._transport.connect()
 
     def _request_locked(
         self,
@@ -756,61 +556,25 @@ class SamsungACClient:
         payload: dict | None = None,
     ) -> tuple[str | None, dict | None]:
         """
-        Send a CoAP request and wait for the response.
+        Send a CoAP request and return the response.
 
-        Reconnects once on failure before raising.
+        Reconnects once on any transport failure before giving up.
         """
         for attempt in range(2):
             try:
                 self._ensure_connected()
-                msg = self._build_message(method, path, payload)
-                self._active_conn.send(msg)
-                return self._receive_response()
-            except SamsungACRequestError:
-                raise
-            except SamsungACConnectionError:
-                raise
-            except Exception as err:
+                return self._transport.roundtrip(method, path, payload)
+            except Exception as err:  # noqa: BLE001
+                self._transport.close()
                 if attempt == 0:
-                    LOGGER.debug("Request to %s failed, reconnecting: %s", path, err)
-                    self._disconnect_locked()
+                    LOGGER.debug(
+                        "Request to %s failed (%s); reconnecting", path, err
+                    )
                     continue
+                msg = f"Request to {path} failed: {err}"
+                raise SamsungACRequestError(msg) from err
 
-                msg_str = f"Request to {path} failed after reconnect: {err}"
-                raise SamsungACRequestError(msg_str) from err
-
-        # Unreachable but satisfies type checkers
         return None, None
-
-    def _receive_response(self) -> tuple[str, dict | None]:
-        """Wait for a CoAP response within the retry/timeout budget."""
-        expected_token = self._mid & 0xFF
-        # CoAP header is 4 bytes + 1 byte token (TKL=1)
-        token_offset = 4
-        min_response_len = token_offset + 1
-
-        for _ in range(self._max_retries):
-            ready, _, _ = select.select([self._active_sock], [], [], self._recv_timeout)
-            if not ready:
-                continue
-
-            data = self._active_conn.recv(4096)
-
-            # Validate token matches our request
-            if len(data) < min_response_len or data[token_offset] != expected_token:
-                LOGGER.debug(
-                    "Discarding mismatched response (expected token %02x, got %s)",
-                    expected_token,
-                    data[token_offset : token_offset + 1].hex()
-                    if len(data) > token_offset
-                    else "short",
-                )
-                continue
-
-            return self._parse_response(data)
-
-        msg = f"No response after {self._max_retries} attempts"
-        raise SamsungACRequestError(msg)
 
     # --- Convenience wrappers (private) ---
     def _get(self, resource: Resource) -> dict | None:
@@ -1093,17 +857,6 @@ class SamsungACClient:
 
 
 # --- Module-level helpers ---
-def _noop_verify(
-    _conn: SSL.Connection,
-    _cert: crypto.X509,
-    _errno: int,
-    _depth: int,
-    _ok: int,
-) -> bool:
-    """Accept any server certificate (AC uses self-signed Samsung chain)."""
-    return True
-
-
 def _samsung_val(data: dict, key: str) -> Any:
     """Look up a value by bare key or Samsung-prefixed key."""
     return data.get(key, data.get(f"{SAMSUNG_PREFIX}{key}"))
