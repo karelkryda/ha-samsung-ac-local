@@ -94,6 +94,7 @@ class ACStatus:
     filter_usage_hours: int | None = None
     filter_capacity_hours: int | None = None
     filter_status: str | None = None
+    power_w: int | None = None
     energy_wh: int | None = None
     supported_modes: list[HvacMode] = field(default_factory=list)
     supported_swing: list[SwingMode] = field(default_factory=list)
@@ -798,6 +799,7 @@ class SamsungACClient:
     def _poll_energy(self, status: ACStatus) -> None:
         data = self._get(Resource.ENERGY)
         if data:
+            status.power_w = _to_int(_samsung_val(data, "instantaneousPower"))
             status.energy_wh = _to_int(_samsung_val(data, "cumulativePower"))
 
     def _poll_air_purify(self, status: ACStatus) -> None:

@@ -33,6 +33,9 @@
       "outdoor_temperature": {
         "name": "Outdoor temperature"
       },
+      "power": {
+        "name": "Power"
+      },
       "energy": {
         "name": "Energy consumption"
       },
