@@ -12,6 +12,12 @@ LOGGER: Logger = getLogger(__package__)
 
 DOMAIN = "samsung_ac_local"
 
+# Config entry keys
+CONF_HOST = "host"
+CONF_TRANSPORT = "transport"
+CONF_PORT = "port"
+CONF_POLL_INTERVAL = "poll_interval"
+
 # Network
 DTLS_PORT = 49154
 # OpenSSL's DTLS1_2_VERSION, which pyOpenSSL does not export. The AC only speaks

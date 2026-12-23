@@ -5,6 +5,7 @@ Controls Samsung OCF air conditioners locally via DTLS/CoAP,
 bypassing the Samsung SmartThings cloud.
 """
 
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from homeassistant.const import Platform
@@ -12,8 +13,14 @@ from homeassistant.exceptions import ConfigEntryNotReady
 
 from .api import SamsungACClient, SamsungACConnectionError
 from .cert import CERT_PEM, KEY_PEM
-from .config_flow import CONF_HOST, CONF_POLL_INTERVAL, CONF_PORT, CONF_TRANSPORT
-from .const import LOGGER, TransportMode
+from .const import (
+    CONF_HOST,
+    CONF_POLL_INTERVAL,
+    CONF_PORT,
+    CONF_TRANSPORT,
+    LOGGER,
+    TransportMode,
+)
 from .coordinator import DEFAULT_POLL_INTERVAL, SamsungACCoordinator
 from .data import SamsungACConfigEntry, SamsungACData
 
@@ -49,8 +56,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: SamsungACConfigEntry) ->
         raise ConfigEntryNotReady(msg) from err
 
     device_info = await hass.async_add_executor_job(client.get_device_info)
+
+    # Persist a transport/port resolved by auto-detection or rediscovery so the
+    # next startup reuses it instead of re-detecting. Done before the update
+    # listener is attached, so it does not trigger a reload.
+    _persist_resolved(hass, entry, client)
+
     poll_interval = entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
-    coordinator = SamsungACCoordinator(hass, client, poll_interval)
+    coordinator = SamsungACCoordinator(hass, entry, client, poll_interval)
     await coordinator.async_config_entry_first_refresh()
 
     entry.runtime_data = SamsungACData(
@@ -74,11 +87,36 @@ async def async_unload_entry(hass: HomeAssistant, entry: SamsungACConfigEntry) -
     return unloaded
 
 
+def _persist_resolved(
+    hass: HomeAssistant, entry: SamsungACConfigEntry, client: SamsungACClient
+) -> None:
+    """Write the resolved transport/port back to the entry if they changed."""
+    port = client.port
+    transport = client.resolved_transport.value
+    if port == entry.data.get(CONF_PORT) and transport == entry.data.get(
+        CONF_TRANSPORT
+    ):
+        return
+    hass.config_entries.async_update_entry(
+        entry,
+        data={**entry.data, CONF_PORT: port, CONF_TRANSPORT: transport},
+    )
+
+
 async def _async_options_updated(
     hass: HomeAssistant, entry: SamsungACConfigEntry
 ) -> None:
-    """Reload the integration when options change."""
-    await hass.config_entries.async_reload(entry.entry_id)
+    """Reload on a user options change; ignore internal data updates.
+
+    The coordinator persists a rediscovered port into entry.data, which also
+    fires this listener. Only a changed poll interval needs a reload.
+    """
+    coordinator = entry.runtime_data.coordinator
+    new_interval = timedelta(
+        seconds=entry.options.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
+    )
+    if coordinator.update_interval != new_interval:
+        await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:

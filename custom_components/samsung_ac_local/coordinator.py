@@ -18,9 +18,10 @@ from .api import (
     SamsungACConnectionError,
     SamsungACRequestError,
 )
-from .const import LOGGER
+from .const import CONF_PORT, LOGGER
 
 if TYPE_CHECKING:
+    from homeassistant.config_entries import ConfigEntry
     from homeassistant.core import HomeAssistant
 
 DEFAULT_POLL_INTERVAL = 30
@@ -37,6 +38,7 @@ class SamsungACCoordinator(DataUpdateCoordinator[ACStatus]):
     def __init__(
         self,
         hass: HomeAssistant,
+        config_entry: ConfigEntry,
         client: SamsungACClient,
         poll_interval: int = DEFAULT_POLL_INTERVAL,
     ) -> None:
@@ -45,6 +47,8 @@ class SamsungACCoordinator(DataUpdateCoordinator[ACStatus]):
 
         Args:
             hass: Home Assistant instance.
+            config_entry: The integration's config entry (used to persist a
+                rediscovered port).
             client: Connected SamsungACClient instance.
             poll_interval: Polling interval in seconds.
 
@@ -53,6 +57,7 @@ class SamsungACCoordinator(DataUpdateCoordinator[ACStatus]):
             hass,
             LOGGER,
             name=f"Samsung AC ({client.host})",
+            config_entry=config_entry,
             update_interval=timedelta(seconds=poll_interval),
             always_update=False,
         )
@@ -74,9 +79,25 @@ class SamsungACCoordinator(DataUpdateCoordinator[ACStatus]):
         self.async_set_updated_data(replace(self.data, **kwargs))
 
     async def _async_update_data(self) -> ACStatus:
-        """Fetch AC status via the blocking DTLS client."""
+        """Fetch AC status via the blocking client."""
         try:
-            return await self.hass.async_add_executor_job(self.client.get_status)
+            status = await self.hass.async_add_executor_job(self.client.get_status)
         except (SamsungACConnectionError, SamsungACRequestError) as err:
             msg = f"Error communicating with AC: {err}"
             raise UpdateFailed(msg) from err
+
+        self._persist_port_if_changed()
+        return status
+
+    @callback
+    def _persist_port_if_changed(self) -> None:
+        """Save a rediscovered port to the entry so restarts skip the scan."""
+        port = self.client.port
+        if port is None or self.config_entry is None:
+            return
+        if self.config_entry.data.get(CONF_PORT) == port:
+            return
+        self.hass.config_entries.async_update_entry(
+            self.config_entry,
+            data={**self.config_entry.data, CONF_PORT: port},
+        )

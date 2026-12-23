@@ -18,13 +18,16 @@ from homeassistant.core import callback
 
 from .api import SamsungACClient, SamsungACConnectionError
 from .cert import CERT_PEM, KEY_PEM
-from .const import DOMAIN, LOGGER, TransportMode
+from .const import (
+    CONF_HOST,
+    CONF_POLL_INTERVAL,
+    CONF_PORT,
+    CONF_TRANSPORT,
+    DOMAIN,
+    LOGGER,
+    TransportMode,
+)
 from .coordinator import DEFAULT_POLL_INTERVAL
-
-CONF_HOST = "host"
-CONF_TRANSPORT = "transport"
-CONF_PORT = "port"
-CONF_POLL_INTERVAL = "poll_interval"
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
