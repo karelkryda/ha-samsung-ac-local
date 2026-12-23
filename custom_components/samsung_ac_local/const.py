@@ -69,6 +69,10 @@ TCP_SCAN_ATTEMPTS = 2
 # so a TCP-only unit falls through to TCP discovery quickly).
 DTLS_PROBE_TIMEOUT = 5.0
 
+# Power (W) above which the AC is actively heating/cooling rather than idle,
+# used to derive the climate hvac_action from the measured instantaneous power.
+RUNNING_POWER_THRESHOLD_W = 50
+
 
 class TransportMode(StrEnum):
     """Secure transport used to reach the AC."""
