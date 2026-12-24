@@ -1,13 +1,13 @@
 # Samsung AC Local
 
-Local control of Samsung OCF air conditioners via DTLS/CoAP - no cloud, no SmartThings dependency after initial pairing.
+Local control of Samsung OCF air conditioners via CoAP over DTLS or TLS - no cloud, no SmartThings dependency after initial pairing.
 
 > [!IMPORTANT]
 > This is a personal project built and tested on my own Samsung AC. Support is best effort. I read issues and pull requests, but I can't promise a fix or a feature for every unit. See [LICENSE](LICENSE) for details.
 
 ## Features
 
-- Direct local communication over DTLS (encrypted UDP)
+- Direct local communication over DTLS/UDP or TLS/TCP, auto-detected
 - Persistent connection with ~50ms command latency
 - Zero-config certificate - just enter the AC's IP address
 - Full climate entity (HVAC modes, temperature, fan, swing, presets)
@@ -51,9 +51,19 @@ Copy `custom_components/samsung_ac_local` to your HA `config/custom_components/`
 1. Go to Settings > Devices & Services > Add Integration
 2. Search for "Samsung AC Local"
 3. Enter the AC's IP address
-4. The integration will test the connection during setup
+4. Leave **Transport** on **auto** (it detects DTLS first, then TLS/TCP), and leave **Port** blank to use the default or auto-discover
+5. The integration tests the connection during setup
 
-That's it. No certificate generation or file management needed.
+That's it for most units. No certificate generation or file management needed.
+
+> [!NOTE]
+> **Transport.** Newer units speak CoAP over **DTLS/UDP** (port 49154). Older units
+> (for example ARTIK051) speak CoAP over **TLS/TCP** on a port the AC assigns itself,
+> which changes on power cycle. `auto` tries DTLS, then discovers the TCP port with a
+> short local scan. On routers with SYN-flood protection that scan can come up empty -
+> if it does, set **Transport** to `tcp` and enter the **Port** yourself (find it with
+> `nmap -p- <ac-ip>`; it is the single open TLS port). A discovered port is saved, so a
+> scan only runs again if that port stops responding.
 
 ### Options
 
@@ -65,12 +75,15 @@ The integration uses a bundled certificate that authenticates as the Samsung clo
 Every Samsung OCF device trusts this UUID after SmartThings pairing. The AC does not verify
 certificate chains - it only checks the UUID against its access control list.
 
+The AC is reached over whichever secure transport its firmware exposes: CoAP over DTLS/UDP,
+or CoAP over TLS/TCP (RFC 8323). The transport is auto-detected at setup and the result saved.
+
 After setup, the integration communicates directly with the AC over the local network.
 SmartThings cloud control continues to work in parallel.
 
 ## Supported models
 
-Tested on Samsung WindFree 2 (AR series). Should work with any Samsung OCF air conditioner that uses DTLS/CoAP on port 49154 after SmartThings pairing.
+Tested on Samsung WindFree 2 (AR series) over DTLS/UDP, and on an ARTIK051 unit (`ARTIK051_PRAC_20K`) over TLS/TCP. Should work with any Samsung OCF air conditioner that exposes either transport after SmartThings pairing.
 
 Users have reported these firmware variants, and the integration handles how they differ from the EU firmware:
 

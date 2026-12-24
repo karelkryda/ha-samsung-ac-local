@@ -11,6 +11,7 @@ from homeassistant.components.climate import ClimateEntity
 from homeassistant.components.climate.const import (
     ATTR_HVAC_MODE,
     ClimateEntityFeature,
+    HVACAction,
     HVACMode,
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
@@ -19,6 +20,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
     DOMAIN,
+    RUNNING_POWER_THRESHOLD_W,
     ConvenientMode,
     FanMode,
     Power,
@@ -195,6 +197,32 @@ class SamsungACClimateEntity(CoordinatorEntity[SamsungACCoordinator], ClimateEnt
             self._attr_hvac_mode = _HVAC_MODE_MAP.get(status.hvac_mode)
         elif status.power == Power.ON and self._attr_hvac_mode == HVACMode.OFF:
             self._attr_hvac_mode = None
+
+        # HVAC action from the measured instantaneous power: a unit that is on
+        # but not drawing is idle (holding temperature), not actively working.
+        mode = self._attr_hvac_mode
+        power = status.power_w
+        if mode in (None, HVACMode.OFF):
+            self._attr_hvac_action = HVACAction.OFF
+        elif mode == HVACMode.FAN_ONLY:
+            self._attr_hvac_action = HVACAction.FAN
+        elif power is None:
+            self._attr_hvac_action = None
+        elif power <= RUNNING_POWER_THRESHOLD_W:
+            self._attr_hvac_action = HVACAction.IDLE
+        elif mode == HVACMode.COOL:
+            self._attr_hvac_action = HVACAction.COOLING
+        elif mode == HVACMode.HEAT:
+            self._attr_hvac_action = HVACAction.HEATING
+        elif mode == HVACMode.DRY:
+            self._attr_hvac_action = HVACAction.DRYING
+        else:  # AUTO: infer direction from current vs target temperature
+            cur = status.current_temperature
+            tgt = status.target_temperature
+            if cur is not None and tgt is not None and cur > tgt:
+                self._attr_hvac_action = HVACAction.COOLING
+            else:
+                self._attr_hvac_action = HVACAction.HEATING
 
         # Temperature
         self._attr_native_current_temperature = status.current_temperature

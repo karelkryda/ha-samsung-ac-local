@@ -11,7 +11,13 @@ from custom_components.samsung_ac_local.api import SamsungACConnectionError
 from custom_components.samsung_ac_local.const import DOMAIN
 
 CONF_HOST = "host"
+CONF_TRANSPORT = "transport"
+CONF_PORT = "port"
 CONF_POLL_INTERVAL = "poll_interval"
+
+# The config flow persists the transport and port the client resolved on
+# connect; the mocked client in conftest reports DTLS on the default port.
+RESOLVED_DATA = {CONF_HOST: "192.168.1.100", CONF_TRANSPORT: "dtls", CONF_PORT: 49154}
 
 
 async def test_full_flow(
@@ -35,7 +41,7 @@ async def test_full_flow(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Samsung AC (192.168.1.100)"
-    assert result["data"] == {CONF_HOST: "192.168.1.100"}
+    assert result["data"] == RESOLVED_DATA
     assert result["result"].unique_id == "192.168.1.100"
 
     mock_samsung_client.connect.assert_called_once()
@@ -77,7 +83,7 @@ async def test_flow_cannot_connect(
 
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["title"] == "Samsung AC (192.168.1.100)"
-    assert result["data"] == {CONF_HOST: "192.168.1.100"}
+    assert result["data"] == RESOLVED_DATA
     mock_setup_entry.assert_called_once()
 
 

@@ -18,15 +18,24 @@ from homeassistant.core import callback
 
 from .api import SamsungACClient, SamsungACConnectionError
 from .cert import CERT_PEM, KEY_PEM
-from .const import DOMAIN, LOGGER
+from .const import (
+    CONF_HOST,
+    CONF_POLL_INTERVAL,
+    CONF_PORT,
+    CONF_TRANSPORT,
+    DOMAIN,
+    LOGGER,
+    TransportMode,
+)
 from .coordinator import DEFAULT_POLL_INTERVAL
-
-CONF_HOST = "host"
-CONF_POLL_INTERVAL = "poll_interval"
 
 STEP_USER_DATA_SCHEMA = vol.Schema(
     {
         vol.Required(CONF_HOST): str,
+        vol.Required(CONF_TRANSPORT, default=TransportMode.AUTO.value): vol.In(
+            [TransportMode.AUTO.value, TransportMode.DTLS.value, TransportMode.TCP.value]
+        ),
+        vol.Optional(CONF_PORT): vol.All(vol.Coerce(int), vol.Range(min=1, max=65535)),
     }
 )
 
@@ -34,7 +43,7 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 class SamsungACLocalConfigFlow(ConfigFlow, domain=DOMAIN):
     """Config flow for Samsung AC Local."""
 
-    VERSION = 2
+    VERSION = 3
 
     @staticmethod
     @callback
@@ -79,10 +88,14 @@ class SamsungACLocalConfigFlow(ConfigFlow, domain=DOMAIN):
         """
         Validate the user input by attempting a DTLS connection.
 
-        Uses the bundled certificate with the Samsung cloud UUID.
+        Uses the bundled certificate with the Samsung cloud UUID. On success,
+        rewrites ``user_input`` with the resolved transport and discovered port
+        so the runtime skips auto-detection on every startup.
         Returns an error key on failure, None on success.
         """
-        client = SamsungACClient(user_input[CONF_HOST], CERT_PEM, KEY_PEM)
+        mode = TransportMode(user_input.get(CONF_TRANSPORT, TransportMode.AUTO))
+        port = user_input.get(CONF_PORT)
+        client = SamsungACClient(user_input[CONF_HOST], CERT_PEM, KEY_PEM, mode, port)
         try:
             client.connect()
         except SamsungACConnectionError:
@@ -90,6 +103,9 @@ class SamsungACLocalConfigFlow(ConfigFlow, domain=DOMAIN):
                 "Connection test to %s failed", user_input[CONF_HOST], exc_info=True
             )
             return "cannot_connect"
+        else:
+            user_input[CONF_TRANSPORT] = client.resolved_transport.value
+            user_input[CONF_PORT] = client.port
         finally:
             client.disconnect()
 
