@@ -6,12 +6,9 @@ status polling, post validation, connection management, and token validation.
 All tests are pure unit tests - no Home Assistant fixtures required.
 """
 
-import logging
-import struct
 from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
-import cbor2
 import pytest
 
 from custom_components.samsung_ac_local.api import (
@@ -29,11 +26,7 @@ from custom_components.samsung_ac_local.api import (
     _to_int,
 )
 from custom_components.samsung_ac_local.const import (
-    COAP_FORMAT_CBOR,
     COAP_GET,
-    COAP_PAYLOAD_MARKER,
-    COAP_POST,
-    DTLS1_2_VERSION,
     SAMSUNG_PREFIX,
     AirPurifyMode,
     AutoCleanSetting,
@@ -72,275 +65,6 @@ def _canned_get_response(
 def client() -> SamsungACClient:
     """Return a SamsungACClient instance without connecting."""
     return SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-
-
-class TestBuildMessage:
-    """Tests for _build_message CoAP frame construction."""
-
-    def test_get_simple_path(self, client: SamsungACClient) -> None:
-        """GET request has correct header, token, and URI-Path options."""
-        msg = client._build_message(COAP_GET, "power/vs/0")
-
-        # Version 1, Type CON, TKL 1
-        assert msg[0] == 0x41
-        # Method GET
-        assert msg[1] == COAP_GET
-        # Message ID (2 bytes big-endian)
-        mid = struct.unpack("!H", msg[2:4])[0]
-        assert mid == 1  # First message
-        # Token (1 byte, low byte of MID)
-        assert msg[4] == mid & 0xFF
-
-    def test_uri_path_segments_encoded(self, client: SamsungACClient) -> None:
-        """Each path segment is encoded as a separate URI-Path option."""
-        msg = client._build_message(COAP_GET, "power/vs/0")
-        # After header (4 bytes) + token (1 byte) = offset 5
-        # First option: delta=11, length=5 ("power")
-        assert msg[5] == (11 << 4) | 5
-        assert msg[6:11] == b"power"
-        # Second option: delta=0, length=2 ("vs")
-        assert msg[11] == (0 << 4) | 2
-        assert msg[12:14] == b"vs"
-        # Third option: delta=0, length=1 ("0")
-        assert msg[14] == (0 << 4) | 1
-        assert msg[15:16] == b"0"
-
-    def test_post_with_payload(self, client: SamsungACClient) -> None:
-        """POST request includes content-format option and CBOR payload."""
-        payload = {"temperature": 22.0}
-        msg = client._build_message(COAP_POST, "temperature/desired/0", payload)
-
-        assert msg[1] == COAP_POST
-        # Find payload marker
-        marker_pos = msg.index(b"\xff")
-        # Payload after marker is valid CBOR
-        decoded = cbor2.loads(msg[marker_pos + 1 :])
-        assert decoded == payload
-
-    def test_content_format_option_before_payload(
-        self, client: SamsungACClient
-    ) -> None:
-        """Content-Format option (12) with value CBOR precedes the payload marker."""
-        payload = {"key": "value"}
-        msg = client._build_message(COAP_POST, "power/vs/0", payload)
-
-        # After the URI-Path options, content-format option should appear
-        # The payload marker 0xFF must exist
-        assert COAP_PAYLOAD_MARKER in msg
-        marker_pos = msg.index(bytes([COAP_PAYLOAD_MARKER]))
-        # The byte before content-format value should be COAP_FORMAT_CBOR (60)
-        # Content-format option: delta from 11 to 12 = 1, length = 1
-        # Encoded as (1 << 4) | 1 = 0x11, then value byte = 60
-        fmt_header = bytes([(1 << 4) | 1, COAP_FORMAT_CBOR])
-        assert fmt_header in msg[:marker_pos]
-
-    def test_mid_increments(self, client: SamsungACClient) -> None:
-        """Message ID increments with each call."""
-        msg1 = client._build_message(COAP_GET, "power/vs/0")
-        msg2 = client._build_message(COAP_GET, "power/vs/0")
-        mid1 = struct.unpack("!H", msg1[2:4])[0]
-        mid2 = struct.unpack("!H", msg2[2:4])[0]
-        assert mid2 == mid1 + 1
-
-    def test_mid_wraps_at_16bit(self, client: SamsungACClient) -> None:
-        """Message ID wraps around at 0xFFFF."""
-        client._mid = 0xFFFE
-        msg = client._build_message(COAP_GET, "power/vs/0")
-        mid = struct.unpack("!H", msg[2:4])[0]
-        assert mid == 0xFFFF
-
-        msg = client._build_message(COAP_GET, "power/vs/0")
-        mid = struct.unpack("!H", msg[2:4])[0]
-        assert mid == 0
-
-    def test_long_segment_uses_extended_length(self, client: SamsungACClient) -> None:
-        """Path segments >= 13 chars use extended length encoding."""
-        long_segment = "a" * 20  # 20 chars > 13
-        msg = client._build_message(COAP_GET, long_segment)
-        # First option at offset 5: delta=11, length=13 (extended)
-        # So first byte is (11 << 4) | 13 = 0xBD
-        assert msg[5] == 0xBD
-        # Extended length byte: 20 - 13 = 7
-        assert msg[6] == 7
-        # Then the segment itself
-        assert msg[7:27] == long_segment.encode()
-
-    def test_no_payload_no_marker(self, client: SamsungACClient) -> None:
-        """GET request without payload has no 0xFF marker."""
-        msg = client._build_message(COAP_GET, "power/vs/0")
-        # Walk past the options - the message should not contain 0xFF as payload marker
-        # (It might appear in option bytes, but not as the CoAP marker)
-        # Verify by parsing: _find_payload_offset should return None
-        assert SamsungACClient._find_payload_offset(msg) is None
-
-
-class TestParseResponse:
-    """Tests for _parse_response code extraction and CBOR decoding."""
-
-    def _make_response(
-        self, code_class: int, code_detail: int, payload: dict | None = None
-    ) -> bytes:
-        """Build a minimal CoAP response frame for testing."""
-        code_byte = (code_class << 5) | code_detail
-        # Ver=1, Type=ACK, TKL=1
-        header = bytes([0x61, code_byte]) + struct.pack("!H", 1) + b"\x01"
-        if payload is not None:
-            cbor_data = cbor2.dumps(payload)
-            # Add a dummy option (content-format) then payload marker
-            header += bytes([(12 << 4) | 1, COAP_FORMAT_CBOR])
-            header += b"\xff" + cbor_data
-        return header
-
-    def test_success_code_extraction(self, client: SamsungACClient) -> None:
-        """Response code 2.05 is correctly extracted."""
-        data = self._make_response(2, 5, {"key": "value"})
-        code, payload = client._parse_response(data)
-        assert code == "2.05"
-        assert payload == {"key": "value"}
-
-    def test_changed_code(self, client: SamsungACClient) -> None:
-        """Response code 2.04 (Changed) is correctly extracted."""
-        resp_payload = {"controlResponse": {"result": True}}
-        data = self._make_response(2, 4, resp_payload)
-        code, payload = client._parse_response(data)
-        assert code == "2.04"
-        assert payload == resp_payload
-
-    def test_error_code(self, client: SamsungACClient) -> None:
-        """Client error 4.04 (Not Found) is correctly extracted."""
-        data = self._make_response(4, 4)
-        code, payload = client._parse_response(data)
-        assert code == "4.04"
-        assert payload is None
-
-    def test_no_payload(self, client: SamsungACClient) -> None:
-        """Response without payload marker returns None payload."""
-        # Just header + token, no options, no payload
-        data = bytes([0x61, (2 << 5) | 5]) + struct.pack("!H", 1) + b"\x01"
-        code, payload = client._parse_response(data)
-        assert code == "2.05"
-        assert payload is None
-
-    def test_malformed_cbor_returns_none(self, client: SamsungACClient) -> None:
-        """Malformed CBOR after payload marker returns None payload."""
-        # Header + token + payload marker + truncated CBOR map (starts map but
-        # never finishes - 0xBF is indefinite-length map, 0xFF alone is break)
-        data = bytes([0x61, (2 << 5) | 5]) + struct.pack("!H", 1) + b"\x01"
-        # 0xBF = start indefinite map, 0x61 = text(1), then cut off
-        data += b"\xff\xbf\x61"
-        code, payload = client._parse_response(data)
-        assert code == "2.05"
-        assert payload is None
-
-    def test_bare_break_payload_returns_none_and_logs(
-        self, client: SamsungACClient, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """Bare 0xFF break payload (firmware quirk) returns None and is logged."""
-        # remotedatacontrol/vs/0 occasionally sends a lone break code as payload
-        data = bytes([0x61, (2 << 5) | 5]) + struct.pack("!H", 1) + b"\x01"
-        data += b"\xff\xff"
-        caplog.set_level(logging.DEBUG, logger="custom_components.samsung_ac_local")
-        code, payload = client._parse_response(data)
-        assert code == "2.05"
-        assert payload is None
-        assert "Undecodable CBOR response" in caplog.text
-        assert "raw=ff" in caplog.text
-
-    def test_non_dict_cbor_returns_value(self, client: SamsungACClient) -> None:
-        """Non-dict CBOR payload (e.g. list) is returned but logged."""
-        # The _parse_response returns whatever cbor2 decodes, even non-dict
-        header = bytes([0x61, (2 << 5) | 5]) + struct.pack("!H", 1) + b"\x01"
-        header += b"\xff" + cbor2.dumps([1, 2, 3])
-        code, payload = client._parse_response(header)
-        assert code == "2.05"
-        # Non-dict payloads are still returned (the caller handles None guard)
-        assert payload == [1, 2, 3]
-
-
-class TestFindPayloadOffset:
-    """Tests for _find_payload_offset option traversal."""
-
-    def test_simple_options_then_payload(self) -> None:
-        """Correctly finds payload after simple options."""
-        # Header (4) + token (1) + option (delta=11, len=5, "power") + marker + payload
-        header = bytes([0x41, 0x01, 0x00, 0x01, 0xAA])
-        option = bytes([(11 << 4) | 5]) + b"power"
-        marker = b"\xff"
-        payload = cbor2.dumps({"key": "val"})
-        data = header + option + marker + payload
-
-        offset = SamsungACClient._find_payload_offset(data)
-        assert offset == len(header) + len(option) + 1
-        assert cbor2.loads(data[offset:]) == {"key": "val"}
-
-    def test_multiple_options(self) -> None:
-        """Correctly walks past multiple options to find payload."""
-        header = bytes([0x41, 0x01, 0x00, 0x01, 0xBB])
-        # First option: delta=11, len=2
-        opt1 = bytes([(11 << 4) | 2]) + b"ab"
-        # Second option: delta=0, len=3
-        opt2 = bytes([(0 << 4) | 3]) + b"cde"
-        marker = b"\xff"
-        payload = cbor2.dumps({})
-        data = header + opt1 + opt2 + marker + payload
-
-        offset = SamsungACClient._find_payload_offset(data)
-        assert offset == len(header) + len(opt1) + len(opt2) + 1
-
-    def test_no_payload_marker(self) -> None:
-        """Returns None when no payload marker exists."""
-        header = bytes([0x41, 0x01, 0x00, 0x01, 0xCC])
-        option = bytes([(11 << 4) | 3]) + b"abc"
-        data = header + option
-
-        assert SamsungACClient._find_payload_offset(data) is None
-
-    def test_extended_delta_one_byte(self) -> None:
-        """Handles 1-byte extended delta (delta=13)."""
-        header = bytes([0x41, 0x01, 0x00, 0x01, 0xDD])
-        # delta=13 means extended: next byte + 13. Encode delta=15 (15-13=2), len 2
-        opt = bytes([(13 << 4) | 2, 2]) + b"xy"
-        marker = b"\xff"
-        payload = cbor2.dumps({"x": 1})
-        data = header + opt + marker + payload
-
-        offset = SamsungACClient._find_payload_offset(data)
-        assert offset is not None
-        assert cbor2.loads(data[offset:]) == {"x": 1}
-
-    def test_extended_delta_two_bytes(self) -> None:
-        """Handles 2-byte extended delta (delta=14)."""
-        header = bytes([0x41, 0x01, 0x00, 0x01, 0xEE])
-        # delta=14 means 2-byte extended: next 2 bytes + 269
-        # Encode delta=270 (270-269=1) => 0x0001, len 1
-        opt = bytes([(14 << 4) | 1, 0x00, 0x01]) + b"z"
-        marker = b"\xff"
-        payload = cbor2.dumps({"y": 2})
-        data = header + opt + marker + payload
-
-        offset = SamsungACClient._find_payload_offset(data)
-        assert offset is not None
-        assert cbor2.loads(data[offset:]) == {"y": 2}
-
-    def test_extended_length_one_byte(self) -> None:
-        """Handles 1-byte extended length (length=13)."""
-        header = bytes([0x41, 0x01, 0x00, 0x01, 0xFF])
-        # Wait - 0xFF in token position is fine, it's not at option position
-        header = bytes([0x41, 0x01, 0x00, 0x01, 0xAB])
-        # delta=11, length=13 (extended): next byte + 13. Encode len=20 (20-13=7)
-        opt = bytes([(11 << 4) | 13, 7]) + b"a" * 20
-        marker = b"\xff"
-        payload = cbor2.dumps({})
-        data = header + opt + marker + payload
-
-        offset = SamsungACClient._find_payload_offset(data)
-        assert offset is not None
-        assert cbor2.loads(data[offset:]) == {}
-
-    def test_empty_message_no_options(self) -> None:
-        """Message with only header and token returns None."""
-        data = bytes([0x41, 0x01, 0x00, 0x01, 0x01])
-        assert SamsungACClient._find_payload_offset(data) is None
 
 
 class TestSamsungVal:
@@ -974,13 +698,13 @@ class TestStatusPolling:
         assert status.filter_status == "Normal"
 
     def test_energy_polling(self) -> None:
-        """Energy consumption is populated."""
+        """Energy consumption is converted from Wh to kWh."""
         status = self._poll(
             {
                 Resource.ENERGY: {f"{SAMSUNG_PREFIX}cumulativePower": "15000"},
             }
         )
-        assert status.energy_wh == 15000
+        assert status.energy_kwh == 15.0
 
     def test_rssi_polling(self) -> None:
         """WiFi RSSI is populated from list."""
@@ -1585,153 +1309,37 @@ class TestSetLight:
         )
 
 
-class TestConnectionManagement:
-    """Tests for connect, disconnect, and reconnect behavior."""
+class TestClientReconnect:
+    """Tests for SamsungACClient reconnect-on-failure and basic properties."""
 
-    def test_connect_success(self) -> None:
-        """Successful connection sets _conn and _sock."""
-        with (
-            patch(
-                "custom_components.samsung_ac_local.api.socket.socket"
-            ) as mock_socket_cls,
-            patch("custom_components.samsung_ac_local.api.crypto"),
-            patch("custom_components.samsung_ac_local.api.SSL") as mock_ssl,
-        ):
-            mock_sock = MagicMock()
-            mock_socket_cls.return_value = mock_sock
-
-            mock_ctx = MagicMock()
-            mock_ssl.Context.return_value = mock_ctx
-            mock_ssl.DTLS_CLIENT_METHOD = "dtls_method"
-            mock_ssl.VERIFY_NONE = 0
-
-            mock_conn = MagicMock()
-            mock_ssl.Connection.return_value = mock_conn
-            mock_conn.do_handshake.return_value = None
-
-            client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-            client.connect()
-
-            assert client.connected is True
-            mock_sock.connect.assert_called_once_with(("192.168.1.100", 49154))
-            mock_conn.set_connect_state.assert_called_once()
-            mock_conn.do_handshake.assert_called()
-
-    def test_connect_caps_dtls_at_1_2(self) -> None:
-        """The context never offers more than DTLS 1.2 (the AC fails DTLS 1.3)."""
-        with (
-            patch("custom_components.samsung_ac_local.api.socket.socket"),
-            patch("custom_components.samsung_ac_local.api.crypto"),
-            patch("custom_components.samsung_ac_local.api.SSL") as mock_ssl,
-        ):
-            mock_ctx = MagicMock()
-            mock_ssl.Context.return_value = mock_ctx
-            mock_ssl.Connection.return_value.do_handshake.return_value = None
-
-            client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-            client.connect()
-
-            mock_ctx.set_max_proto_version.assert_called_once_with(DTLS1_2_VERSION)
-            assert DTLS1_2_VERSION == 0xFEFD
-
-    def test_connect_timeout_raises(self) -> None:
-        """Raises SamsungACConnectionError on handshake timeout."""
-        with (
-            patch(
-                "custom_components.samsung_ac_local.api.time.monotonic",
-            ) as mock_time,
-            patch(
-                "custom_components.samsung_ac_local.api.socket.socket",
-            ) as mock_socket_cls,
-            patch("custom_components.samsung_ac_local.api.crypto"),
-            patch(
-                "custom_components.samsung_ac_local.api.SSL",
-            ) as mock_ssl,
-            patch(
-                "custom_components.samsung_ac_local.api.select.select",
-            ) as mock_select,
-        ):
-            mock_sock = MagicMock()
-            mock_socket_cls.return_value = mock_sock
-
-            mock_ctx = MagicMock()
-            mock_ssl.Context.return_value = mock_ctx
-            mock_ssl.DTLS_CLIENT_METHOD = "dtls_method"
-            mock_ssl.VERIFY_NONE = 0
-            mock_ssl.WantReadError = type("WantReadError", (Exception,), {})
-            mock_ssl.Error = type("SSLError", (Exception,), {})
-
-            mock_conn = MagicMock()
-            mock_ssl.Connection.return_value = mock_conn
-            mock_conn.do_handshake.side_effect = mock_ssl.WantReadError()
-
-            mock_select.return_value = ([mock_sock], [], [])
-
-            # Simulate time passing beyond timeout (10s)
-            mock_time.side_effect = [0.0, 0.0, 5.0, 11.0]
-
-            client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-            with pytest.raises(SamsungACConnectionError, match="timed out"):
-                client.connect()
-
-    def test_disconnect_clears_state(self) -> None:
-        """Disconnect clears _conn and _sock."""
+    def test_request_reconnects_on_failure(self) -> None:
+        """A transport failure triggers one reconnect before succeeding."""
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-        client._conn = MagicMock()
-        client._sock = MagicMock()
+        transport = MagicMock()
+        transport.connected = True
+        transport.roundtrip.side_effect = [
+            OSError("Connection reset"),
+            ("2.05", {"key": "val"}),
+        ]
+        client._transport = transport
 
-        client.disconnect()
-
-        assert client._conn is None
-        assert client._sock is None
-        assert client.connected is False
-
-    def test_disconnect_when_not_connected(self) -> None:
-        """Disconnect is safe to call when not connected."""
-        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-        client.disconnect()  # Should not raise
-        assert client.connected is False
-
-    @patch("custom_components.samsung_ac_local.api.select.select")
-    def test_request_reconnects_on_failure(self, mock_select: MagicMock) -> None:
-        """Request retries with reconnect after first failure."""
-        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-
-        mock_conn = MagicMock()
-        client._conn = mock_conn
-        client._sock = MagicMock()
-
-        # First send raises (connection lost)
-        mock_conn.send.side_effect = OSError("Connection reset")
-
-        # After reconnect, new connection works
-        new_conn = MagicMock()
-        new_sock = MagicMock()
-
-        # Build response: ACK, code 2.05, MID matches second _build_message call
-        # First attempt: _mid 0->1 (token=0x01), send fails, reconnect
-        # Second attempt: _mid 1->2 (token=0x02), send succeeds
-        response = bytes([0x61, (2 << 5) | 5, 0x00, 0x02, 0x02])
-        response += b"\xff" + cbor2.dumps({"key": "val"})
-        new_conn.recv.return_value = response
-        new_conn.send.return_value = None
-
-        mock_select.return_value = ([new_sock], [], [])
-
-        with patch.object(client, "_connect_locked") as mock_connect:
-
-            def do_connect() -> None:
-                client._conn = new_conn
-                client._sock = new_sock
-
-            mock_connect.side_effect = do_connect
-
-            code, data = client._request_locked(COAP_GET, "power/vs/0")
+        code, data = client._request_locked(COAP_GET, "power/vs/0")
 
         assert code == "2.05"
         assert data == {"key": "val"}
-        # Verify reconnect was triggered
-        mock_connect.assert_called_once()
+        assert transport.roundtrip.call_count == 2
+        transport.close.assert_called_once()
+
+    def test_request_gives_up_after_second_failure(self) -> None:
+        """A second consecutive failure raises SamsungACRequestError."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        transport = MagicMock()
+        transport.connected = True
+        transport.roundtrip.side_effect = OSError("down")
+        client._transport = transport
+
+        with pytest.raises(SamsungACRequestError, match="failed"):
+            client._request_locked(COAP_GET, "power/vs/0")
 
     def test_host_property(self) -> None:
         """Host property returns the configured address."""
@@ -1742,103 +1350,6 @@ class TestConnectionManagement:
         """Connected property is False before connect()."""
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
         assert client.connected is False
-
-
-class TestTokenValidation:
-    """Tests for _receive_response token matching."""
-
-    @patch("custom_components.samsung_ac_local.api.select.select")
-    def test_matching_token_accepted(self, mock_select: MagicMock) -> None:
-        """Response with matching token is accepted."""
-        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-        client._mid = 42
-
-        mock_conn = MagicMock()
-        mock_sock = MagicMock()
-        client._conn = mock_conn
-        client._sock = mock_sock
-
-        # Build response with token = 42 (0x2A)
-        response = bytes([0x61, (2 << 5) | 5, 0x00, 0x2A, 0x2A])
-        mock_conn.recv.return_value = response
-        mock_select.return_value = ([mock_sock], [], [])
-
-        code, _payload = client._receive_response()
-        assert code == "2.05"
-
-    @patch("custom_components.samsung_ac_local.api.select.select")
-    def test_mismatched_token_discarded(self, mock_select: MagicMock) -> None:
-        """Response with wrong token is discarded, raises after retries."""
-        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-        client._mid = 42
-
-        mock_conn = MagicMock()
-        mock_sock = MagicMock()
-        client._conn = mock_conn
-        client._sock = mock_sock
-
-        # Response with wrong token (0x99 instead of 0x2A)
-        wrong_response = bytes([0x61, (2 << 5) | 5, 0x00, 0x2A, 0x99])
-        mock_conn.recv.return_value = wrong_response
-        mock_select.return_value = ([mock_sock], [], [])
-
-        with pytest.raises(SamsungACRequestError, match="No response after"):
-            client._receive_response()
-
-    @patch("custom_components.samsung_ac_local.api.select.select")
-    def test_timeout_no_data_raises(self, mock_select: MagicMock) -> None:
-        """Raises SamsungACRequestError when select times out."""
-        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-        client._mid = 1
-
-        mock_sock = MagicMock()
-        client._conn = MagicMock()
-        client._sock = mock_sock
-
-        # select returns empty (no data ready)
-        mock_select.return_value = ([], [], [])
-
-        with pytest.raises(SamsungACRequestError, match="No response after"):
-            client._receive_response()
-
-    @patch("custom_components.samsung_ac_local.api.select.select")
-    def test_short_response_discarded(self, mock_select: MagicMock) -> None:
-        """Response shorter than minimum is discarded."""
-        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-        client._mid = 1
-
-        mock_conn = MagicMock()
-        mock_sock = MagicMock()
-        client._conn = mock_conn
-        client._sock = mock_sock
-
-        # Response too short (only 4 bytes, needs at least 5 for TKL=1)
-        mock_conn.recv.return_value = bytes([0x61, 0x45, 0x00, 0x01])
-        mock_select.return_value = ([mock_sock], [], [])
-
-        with pytest.raises(SamsungACRequestError, match="No response after"):
-            client._receive_response()
-
-    @patch("custom_components.samsung_ac_local.api.select.select")
-    def test_second_response_matches(self, mock_select: MagicMock) -> None:
-        """First mismatched response discarded, second matching one accepted."""
-        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
-        client._mid = 5
-        client._max_retries = 3
-
-        mock_conn = MagicMock()
-        mock_sock = MagicMock()
-        client._conn = mock_conn
-        client._sock = mock_sock
-
-        # First: wrong token (0x99), second: correct token (0x05)
-        wrong = bytes([0x61, (2 << 5) | 5, 0x00, 0x05, 0x99])
-        correct = bytes([0x61, (2 << 5) | 5, 0x00, 0x05, 0x05])
-        mock_conn.recv.side_effect = [wrong, correct]
-        mock_select.return_value = ([mock_sock], [], [])
-
-        code, _ = client._receive_response()
-        assert code == "2.05"
 
 
 class TestGetWrapper:

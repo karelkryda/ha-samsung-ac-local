@@ -21,6 +21,7 @@ from custom_components.samsung_ac_local.const import (
     LightMode,
     Power,
     SwingMode,
+    TransportMode,
 )
 
 
@@ -47,7 +48,7 @@ def mock_status() -> ACStatus:
         filter_usage_hours=120,
         filter_capacity_hours=2000,
         filter_status="Normal",
-        energy_wh=15000,
+        energy_kwh=15.0,
         supported_modes=[
             HvacMode.AUTO,
             HvacMode.COOL,
@@ -100,6 +101,8 @@ def mock_client(mock_status: ACStatus, mock_device_info: DeviceInfo) -> MagicMoc
     client = MagicMock(spec=SamsungACClient)
     client.host = "192.168.1.100"
     client.connected = True
+    client.port = 49154
+    client.resolved_transport = TransportMode.DTLS
     client.connect.return_value = None
     client.disconnect.return_value = None
     client.get_status.return_value = mock_status
@@ -138,5 +141,9 @@ def mock_samsung_client() -> Generator[MagicMock]:
         client_instance = MagicMock(spec=SamsungACClient)
         client_instance.connect.return_value = None
         client_instance.disconnect.return_value = None
+        # The flow persists the resolved transport and port after a successful
+        # connect, so give the mock concrete values to write back.
+        client_instance.resolved_transport = TransportMode.DTLS
+        client_instance.port = 49154
         mock_cls.return_value = client_instance
         yield client_instance

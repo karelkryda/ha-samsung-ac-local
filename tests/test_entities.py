@@ -82,7 +82,7 @@ async def _async_setup_integration(
         entry = MockConfigEntry(
             domain=DOMAIN,
             data={"host": "192.168.1.100"},
-            version=2,
+            version=3,
         )
         entry.add_to_hass(hass)
         await hass.config_entries.async_setup(entry.entry_id)
@@ -591,12 +591,12 @@ class TestSensorsState:
         hass: HomeAssistant,
         setup_integration: MockConfigEntry,
     ) -> None:
-        """Energy sensor reports cumulative consumption in Wh."""
+        """Energy sensor reports cumulative consumption in kWh."""
         _ = setup_integration
-        entity_id = _get_entity_id(hass, "sensor", f"{DEVICE_ID}_energy_wh")
+        entity_id = _get_entity_id(hass, "sensor", f"{DEVICE_ID}_energy_kwh")
         state = hass.states.get(entity_id)
         assert state is not None
-        assert int(state.state) == 15000
+        assert float(state.state) == 15.0
 
     async def test_filter_usage(
         self,

@@ -43,7 +43,7 @@ STEP_USER_DATA_SCHEMA = vol.Schema(
 class SamsungACLocalConfigFlow(ConfigFlow, domain=DOMAIN):
     """Config flow for Samsung AC Local."""
 
-    VERSION = 2
+    VERSION = 3
 
     @staticmethod
     @callback

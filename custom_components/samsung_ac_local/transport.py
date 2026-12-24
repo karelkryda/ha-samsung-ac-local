@@ -515,7 +515,11 @@ class AutoTransport(CoapTransport):
         self.close()
         errors: list[str] = []
         for factory in (DtlsTransport, TcpTlsTransport):
-            candidate = factory(self._host, self._cert_pem, self._key_pem)
+            # A configured port is a TCP port (DTLS uses its fixed DTLS_PORT), so
+            # only the TCP candidate takes it. This lets a user who picks auto and
+            # enters the known TCP port skip the port scan.
+            port = self._port if factory is TcpTlsTransport else None
+            candidate = factory(self._host, self._cert_pem, self._key_pem, port)
             if isinstance(candidate, DtlsTransport):
                 # Fail fast when there is no DTLS endpoint, so auto reaches TCP.
                 candidate._handshake_timeout = DTLS_PROBE_TIMEOUT

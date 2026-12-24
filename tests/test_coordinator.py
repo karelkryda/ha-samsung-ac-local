@@ -5,13 +5,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import UpdateFailed
+from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.samsung_ac_local.api import (
     ACStatus,
     SamsungACConnectionError,
     SamsungACRequestError,
 )
-from custom_components.samsung_ac_local.const import FanMode, Power
+from custom_components.samsung_ac_local.const import DOMAIN, FanMode, Power
 from custom_components.samsung_ac_local.coordinator import (
     DEFAULT_POLL_INTERVAL,
     SamsungACCoordinator,
@@ -21,12 +22,25 @@ CUSTOM_POLL_INTERVAL = 60
 
 
 @pytest.fixture
+def config_entry(hass: HomeAssistant) -> MockConfigEntry:
+    """Return a config entry whose stored port matches the mocked client."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={"host": "192.168.1.100", "port": 49154},
+        version=3,
+    )
+    entry.add_to_hass(hass)
+    return entry
+
+
+@pytest.fixture
 def coordinator(
     hass: HomeAssistant,
+    config_entry: MockConfigEntry,
     mock_client: MagicMock,
 ) -> SamsungACCoordinator:
     """Return a SamsungACCoordinator with a mocked client."""
-    return SamsungACCoordinator(hass, mock_client)
+    return SamsungACCoordinator(hass, config_entry, mock_client)
 
 
 async def test_successful_update(
@@ -104,10 +118,13 @@ async def test_default_poll_interval(
 
 async def test_custom_poll_interval(
     hass: HomeAssistant,
+    config_entry: MockConfigEntry,
     mock_client: MagicMock,
 ) -> None:
     """Custom poll interval is applied."""
-    coord = SamsungACCoordinator(hass, mock_client, poll_interval=CUSTOM_POLL_INTERVAL)
+    coord = SamsungACCoordinator(
+        hass, config_entry, mock_client, poll_interval=CUSTOM_POLL_INTERVAL
+    )
 
     assert coord.update_interval is not None
     assert coord.update_interval.total_seconds() == CUSTOM_POLL_INTERVAL
