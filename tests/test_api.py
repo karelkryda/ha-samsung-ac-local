@@ -676,17 +676,17 @@ class TestStatusPolling:
         )
         assert status.hvac_mode == HvacMode.HEAT
 
-    def test_mode_polling_working_mode_precedence(self) -> None:
-        """The workingMode key takes precedence over the modes list."""
+    def test_mode_polling_selected_mode_precedence(self) -> None:
+        """The selected mode wins over what the unit is doing right now."""
         status = self._poll(
             {
                 Resource.MODE: {
-                    "workingMode": "Cool",
-                    f"{SAMSUNG_PREFIX}modes": ["Heat"],
+                    "workingMode": "Dry",
+                    f"{SAMSUNG_PREFIX}modes": ["Auto"],
                 },
             }
         )
-        assert status.hvac_mode == HvacMode.COOL
+        assert status.hvac_mode == HvacMode.AUTO
 
     def test_mode_polling_unknown_working_mode_fallback(self) -> None:
         """An unknown workingMode value falls back to the modes list."""

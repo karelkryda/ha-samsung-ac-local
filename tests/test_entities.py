@@ -172,6 +172,23 @@ class TestClimateState:
         assert state is not None
         assert state.state == STATE_UNKNOWN
 
+    async def test_unknown_power_is_not_reported_as_running(
+        self,
+        hass: HomeAssistant,
+        mock_client: MagicMock,
+        mock_status: ACStatus,
+        setup_integration: MockConfigEntry,
+    ) -> None:
+        """A mode without a power state does not show an idle unit as running."""
+        coordinator = setup_integration.runtime_data.coordinator
+        mock_client.get_status.return_value = replace(mock_status, power=None)
+        await coordinator.async_refresh()
+        await hass.async_block_till_done()
+        entity_id = _get_entity_id(hass, "climate", f"{DEVICE_ID}_climate")
+        state = hass.states.get(entity_id)
+        assert state is not None
+        assert state.state == STATE_UNKNOWN
+
     async def test_target_temperature(
         self,
         hass: HomeAssistant,

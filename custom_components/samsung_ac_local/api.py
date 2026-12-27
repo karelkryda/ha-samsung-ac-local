@@ -889,13 +889,16 @@ class SamsungACClient:
         if not data:
             return
 
-        # Some firmwares omit workingMode and report the mode only in a
-        # one-element modes list
-        mode = _parse_hvac_mode(data.get("workingMode"))
+        # The one-element modes list holds the selected mode. workingMode is what
+        # the unit is doing right now, such as Dry while Auto is selected, so it
+        # is only used when the list has no known mode.
+        mode = None
+        modes = _samsung_val(data, "modes")
+        if isinstance(modes, list) and modes:
+            mode = _parse_hvac_mode(modes[0])
+
         if mode is None:
-            modes = _samsung_val(data, "modes")
-            if isinstance(modes, list) and modes:
-                mode = _parse_hvac_mode(modes[0])
+            mode = _parse_hvac_mode(data.get("workingMode"))
 
         status.hvac_mode = mode
         status.beep = _parse_beep(data)
