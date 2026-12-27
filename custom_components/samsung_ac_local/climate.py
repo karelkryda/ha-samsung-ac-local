@@ -191,6 +191,10 @@ class SamsungACClimateEntity(CoordinatorEntity[SamsungACCoordinator], ClimateEnt
         # be read is unknown rather than the last known OFF.
         if status.power == Power.OFF:
             self._attr_hvac_mode = HVACMode.OFF
+        elif status.power is None:
+            # The AC reports a mode even while off, so the mode alone does not
+            # tell whether it is running
+            self._attr_hvac_mode = None
         elif status.hvac_mode:
             self._attr_hvac_mode = _HVAC_MODE_MAP.get(status.hvac_mode)
         elif status.power == Power.ON and self._attr_hvac_mode == HVACMode.OFF:
