@@ -1744,6 +1744,11 @@ class TestConnectionManagement:
         assert client.connected is False
 
 
+def _request(mid: int) -> bytes:
+    """Return the header and token of a GET request."""
+    return bytes([0x41, 0x01, 0x00, mid, mid])
+
+
 class TestTokenValidation:
     """Tests for _receive_response token matching."""
 
@@ -1757,13 +1762,14 @@ class TestTokenValidation:
         mock_sock = MagicMock()
         client._conn = mock_conn
         client._sock = mock_sock
+        client._recv_timeout = 0.02
 
         # Build response with token = 42 (0x2A)
         response = bytes([0x61, (2 << 5) | 5, 0x00, 0x2A, 0x2A])
         mock_conn.recv.return_value = response
         mock_select.return_value = ([mock_sock], [], [])
 
-        code, _payload = client._receive_response()
+        code, _payload = client._receive_response(_request(client._mid))
         assert code == "2.05"
 
     @patch("custom_components.samsung_ac_local.api.select.select")
@@ -1776,6 +1782,7 @@ class TestTokenValidation:
         mock_sock = MagicMock()
         client._conn = mock_conn
         client._sock = mock_sock
+        client._recv_timeout = 0.02
 
         # Response with wrong token (0x99 instead of 0x2A)
         wrong_response = bytes([0x61, (2 << 5) | 5, 0x00, 0x2A, 0x99])
@@ -1783,7 +1790,7 @@ class TestTokenValidation:
         mock_select.return_value = ([mock_sock], [], [])
 
         with pytest.raises(SamsungACRequestError, match="No response after"):
-            client._receive_response()
+            client._receive_response(_request(client._mid))
 
     @patch("custom_components.samsung_ac_local.api.select.select")
     def test_timeout_no_data_raises(self, mock_select: MagicMock) -> None:
@@ -1794,12 +1801,13 @@ class TestTokenValidation:
         mock_sock = MagicMock()
         client._conn = MagicMock()
         client._sock = mock_sock
+        client._recv_timeout = 0.02
 
         # select returns empty (no data ready)
         mock_select.return_value = ([], [], [])
 
         with pytest.raises(SamsungACRequestError, match="No response after"):
-            client._receive_response()
+            client._receive_response(_request(client._mid))
 
     @patch("custom_components.samsung_ac_local.api.select.select")
     def test_short_response_discarded(self, mock_select: MagicMock) -> None:
@@ -1811,13 +1819,14 @@ class TestTokenValidation:
         mock_sock = MagicMock()
         client._conn = mock_conn
         client._sock = mock_sock
+        client._recv_timeout = 0.02
 
         # Response too short (only 4 bytes, needs at least 5 for TKL=1)
         mock_conn.recv.return_value = bytes([0x61, 0x45, 0x00, 0x01])
         mock_select.return_value = ([mock_sock], [], [])
 
         with pytest.raises(SamsungACRequestError, match="No response after"):
-            client._receive_response()
+            client._receive_response(_request(client._mid))
 
     @patch("custom_components.samsung_ac_local.api.select.select")
     def test_second_response_matches(self, mock_select: MagicMock) -> None:
@@ -1830,6 +1839,7 @@ class TestTokenValidation:
         mock_sock = MagicMock()
         client._conn = mock_conn
         client._sock = mock_sock
+        client._recv_timeout = 0.02
 
         # First: wrong token (0x99), second: correct token (0x05)
         wrong = bytes([0x61, (2 << 5) | 5, 0x00, 0x05, 0x99])
@@ -1837,8 +1847,45 @@ class TestTokenValidation:
         mock_conn.recv.side_effect = [wrong, correct]
         mock_select.return_value = ([mock_sock], [], [])
 
-        code, _ = client._receive_response()
+        code, _ = client._receive_response(_request(client._mid))
         assert code == "2.05"
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_stale_confirmable_messages_are_acknowledged(
+        self, mock_select: MagicMock
+    ) -> None:
+        """Repeated 4.04 replies are acknowledged and do not use up attempts."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        mock_conn = MagicMock()
+        client._conn = mock_conn
+        client._sock = MagicMock()
+        stale = [bytes([0x41, 0x84, 0x10, mid, mid]) for mid in (1, 2, 3, 4)]
+        correct = bytes([0x61, 0x45, 0x00, 0x09, 0x09])
+        mock_conn.recv.side_effect = [*stale, correct]
+        mock_select.return_value = ([client._sock], [], [])
+
+        code, _ = client._receive_response(_request(9))
+
+        assert code == "2.05"
+        assert [call.args[0] for call in mock_conn.send.call_args_list] == [
+            bytes([0x60, 0, 0x10, mid]) for mid in (1, 2, 3, 4)
+        ]
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_unanswered_request_is_sent_again(self, mock_select: MagicMock) -> None:
+        """A lost request is repeated with the same message ID."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        mock_conn = MagicMock()
+        mock_conn.pending.return_value = 0
+        client._conn = mock_conn
+        client._sock = MagicMock()
+        mock_conn.recv.return_value = bytes([0x61, 0x45, 0x00, 0x09, 0x09])
+        mock_select.side_effect = [([], [], []), ([client._sock], [], [])]
+
+        code, _ = client._receive_response(_request(9))
+
+        assert code == "2.05"
+        mock_conn.send.assert_called_once_with(_request(9))
 
 
 class TestGetWrapper:

@@ -33,7 +33,7 @@ Home Assistant custom integration for local control of Samsung OCF air condition
 - Blocking client + executor: pyOpenSSL DTLS is synchronous. No async DTLS lib exists for Python.
 - Bundled certificate: The Samsung cloud UUID is global (same for all Samsung OCF devices) and provisioned into every device's ACL during SmartThings pairing. The AC does not verify cert chains - it only extracts the UUID and checks ACL. This means zero setup beyond providing the AC IP.
 - Class-level timeouts: 10s handshake, 3s recv - not configurable, they're protocol physics.
-- Token validation in responses: UDP can deliver stale/reordered packets.
+- Token validation in responses: UDP can deliver stale/reordered packets. Confirmable messages (e.g. 4.04 replies) are always acknowledged, otherwise the AC keeps repeating them.
 - Samsung uses Fahrenheit for outdoor temp in options array despite device locale.
 - `_get()` guards against non-dict CBOR responses (firmware quirk, returns None).
 - Optimistic state updates: after a command `_post()` confirms, entities update coordinator data immediately via `async_update_optimistic()`. No post-command polling. The regular poll cycle (configurable, default 30s) serves as reconciliation for side effects and external changes.

@@ -53,6 +53,12 @@ from .const import (
     TemperatureUnit,
 )
 
+# CoAP framing
+_COAP_HEADER_LEN = 4
+_COAP_TYPE_CON = 0
+_COAP_ACK_HEADER = 0x60
+_MAX_DATAGRAM = 16384
+
 # The Light mode option is inverted relative to the panel state
 _LIGHT_OPTION_INVERSE: dict[LightMode, LightMode] = {
     LightMode.ON: LightMode.OFF,
@@ -765,7 +771,7 @@ class SamsungACClient:
                 self._ensure_connected()
                 msg = self._build_message(method, path, payload)
                 self._active_conn.send(msg)
-                return self._receive_response()
+                return self._receive_response(msg)
             except SamsungACRequestError:
                 raise
             except SamsungACConnectionError:
@@ -782,35 +788,53 @@ class SamsungACClient:
         # Unreachable but satisfies type checkers
         return None, None
 
-    def _receive_response(self) -> tuple[str, dict | None]:
-        """Wait for a CoAP response within the retry/timeout budget."""
-        expected_token = self._mid & 0xFF
-        # CoAP header is 4 bytes + 1 byte token (TKL=1)
-        token_offset = 4
-        min_response_len = token_offset + 1
+    def _receive_response(self, request: bytes) -> tuple[str, dict | None]:
+        """
+        Wait for the CoAP response to ``request``.
 
-        for _ in range(self._max_retries):
-            ready, _, _ = select.select([self._active_sock], [], [], self._recv_timeout)
-            if not ready:
-                continue
+        The AC sends some replies (such as 4.04) as confirmable messages and
+        repeats them until they are acknowledged. Every confirmable message is
+        therefore acknowledged, and stale ones are skipped without using up
+        an attempt. An unanswered request is sent again with the same ID.
+        """
+        for attempt in range(self._max_retries):
+            if attempt:
+                self._active_conn.send(request)
 
-            data = self._active_conn.recv(4096)
+            deadline = time.monotonic() + self._recv_timeout
+            while (data := self._receive_datagram(deadline)) is not None:
+                if len(data) < _COAP_HEADER_LEN:
+                    continue
 
-            # Validate token matches our request
-            if len(data) < min_response_len or data[token_offset] != expected_token:
-                LOGGER.debug(
-                    "Discarding mismatched response (expected token %02x, got %s)",
-                    expected_token,
-                    data[token_offset : token_offset + 1].hex()
-                    if len(data) > token_offset
-                    else "short",
-                )
-                continue
+                if (data[0] >> 4) & 3 == _COAP_TYPE_CON:
+                    self._active_conn.send(
+                        bytes([_COAP_ACK_HEADER, 0]) + data[2:_COAP_HEADER_LEN]
+                    )
 
-            return self._parse_response(data)
+                token_end = _COAP_HEADER_LEN + (data[0] & 0x0F)
+                if data[1] and data[_COAP_HEADER_LEN:token_end] == request[4:5]:
+                    return self._parse_response(data)
+
+                LOGGER.debug("Skipping stale CoAP message %s", data[:8].hex())
 
         msg = f"No response after {self._max_retries} attempts"
         raise SamsungACRequestError(msg)
+
+    def _receive_datagram(self, deadline: float) -> bytes | None:
+        """Return the next decrypted datagram, or None once the deadline passes."""
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not self._active_conn.pending():
+                ready, _, _ = select.select([self._active_sock], [], [], remaining)
+                if not ready:
+                    return None
+
+            try:
+                return self._active_conn.recv(_MAX_DATAGRAM)
+            except SSL.WantReadError:
+                # The datagram carried no application data
+                continue
+
+        return None
 
     # --- Convenience wrappers (private) ---
     def _get(self, resource: Resource) -> dict | None:
