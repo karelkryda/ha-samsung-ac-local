@@ -1,9 +1,4 @@
-"""
-Runtime data types for the Samsung AC Local integration.
-
-Defines the typed ConfigEntry alias and the runtime data structure
-stored in ``entry.runtime_data`` during the config entry lifecycle.
-"""
+"""Runtime data types for the Samsung AC Local integration."""
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -13,19 +8,17 @@ if TYPE_CHECKING:
 
     from .api import DeviceInfo, SamsungACClient
     from .coordinator import SamsungACCoordinator
+    from .service import AcSessionService
 
 type SamsungACConfigEntry = ConfigEntry[SamsungACData]
 
 
 @dataclass
 class SamsungACData:
-    """
-    Runtime data for a Samsung AC config entry.
-
-    Created during entry setup and available via ``entry.runtime_data``.
-    Cleaned up automatically on unload.
-    """
+    """Runtime data for a Samsung AC config entry."""
 
     client: SamsungACClient
     coordinator: SamsungACCoordinator
     device_info: DeviceInfo
+    service: AcSessionService
+    device_id: str

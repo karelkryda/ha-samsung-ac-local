@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.button import ButtonEntity, ButtonEntityDescription
 from homeassistant.const import EntityCategory
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, AutoCleanAction, FreezeWashAction
@@ -17,8 +18,8 @@ from .coordinator import SamsungACCoordinator
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-    from .api import SamsungACClient
     from .data import SamsungACConfigEntry, SamsungACData
+    from .service import AcSessionService
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -72,9 +73,9 @@ async def async_setup_entry(
 ) -> None:
     """Set up Samsung AC button entities."""
     data: SamsungACData = entry.runtime_data
-    device_id = data.device_info.mac_wifi or data.client.host
+    device_id = data.device_id
     async_add_entities(
-        SamsungACButton(data.coordinator, data.client, description, device_id)
+        SamsungACButton(data.coordinator, data.service, description, device_id)
         for description in BUTTONS
     )
 
@@ -88,7 +89,7 @@ class SamsungACButton(CoordinatorEntity[SamsungACCoordinator], ButtonEntity):
     def __init__(
         self,
         coordinator: SamsungACCoordinator,
-        client: SamsungACClient,
+        service: AcSessionService,
         description: SamsungACButtonDescription,
         device_id: str,
     ) -> None:
@@ -97,19 +98,21 @@ class SamsungACButton(CoordinatorEntity[SamsungACCoordinator], ButtonEntity):
 
         Args:
             coordinator: The data update coordinator.
-            client: The Samsung AC client for sending commands.
+            service: Session service handling command queue.
             description: Entity description defining the button type.
             device_id: Device identifier (MAC or host).
 
         """
         super().__init__(coordinator)
-        self._client = client
+        self._service = service
         self.entity_description = description
         self._attr_unique_id = f"{device_id}_{description.key}"
         self._attr_device_info = {"identifiers": {(DOMAIN, device_id)}}
 
     async def async_press(self) -> None:
-        """Execute the button action."""
+        """Execute the button action via session service queue."""
         desc = self.entity_description
-        method = getattr(self._client, desc.method)
-        await self.hass.async_add_executor_job(method, desc.argument)
+        ok = bool(await self._service.async_call(desc.method, desc.argument))
+        if not ok:
+            msg = f"Кондиционер недоступен или не подтвердил действие ({desc.method})"
+            raise HomeAssistantError(msg)

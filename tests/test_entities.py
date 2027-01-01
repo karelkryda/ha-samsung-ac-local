@@ -3,6 +3,7 @@ Tests for Samsung AC Local entity
 platforms (climate, sensor, switch, binary_sensor).
 """
 
+import asyncio
 from dataclasses import replace
 from unittest.mock import MagicMock, call, patch
 
@@ -57,6 +58,7 @@ from custom_components.samsung_ac_local.const import (
     SwingMode,
     TemperatureUnit,
 )
+from custom_components.samsung_ac_local.service import ServiceConfig
 
 DEVICE_ID = "AA:BB:CC:DD:EE:FF"
 
@@ -75,17 +77,36 @@ async def _async_setup_integration(
     mock_client: MagicMock,
 ) -> MockConfigEntry:
     """Add and set up a config entry that uses the mocked client."""
-    with patch(
-        "custom_components.samsung_ac_local.SamsungACClient",
-    ) as mock_cls:
+    with (
+        patch(
+            "custom_components.samsung_ac_local.SamsungACClient",
+        ) as mock_cls,
+        patch(
+            "custom_components.samsung_ac_local.build_service_config",
+            return_value=ServiceConfig(
+                port=49155,
+                poll_interval=30.0,
+                startup_quiet=0.0,
+                inter_request_delay=0.0,
+                post_command_poll_delay=0.05,
+            ),
+        ),
+    ):
         mock_cls.return_value = mock_client
         entry = MockConfigEntry(
             domain=DOMAIN,
-            data={"host": "192.168.1.100"},
+            data={"host": "192.168.1.100", "entity_device_id": DEVICE_ID},
             version=2,
         )
         entry.add_to_hass(hass)
         await hass.config_entries.async_setup(entry.entry_id)
+        for _ in range(150):
+            if (
+                entry.runtime_data.coordinator.last_update_success
+                and entry.runtime_data.coordinator.data is not None
+            ):
+                break
+            await asyncio.sleep(0.01)
         await hass.async_block_till_done()
     return entry
 
@@ -158,7 +179,9 @@ class TestClimateState:
         """A unit turned on with an unreadable mode is unknown, not still off."""
         coordinator = setup_integration.runtime_data.coordinator
         mock_client.get_status.return_value = replace(mock_status, power=Power.OFF)
-        await coordinator.async_refresh()
+        coordinator.push_status_from_service(
+            replace(mock_client.get_status.return_value)
+        )
         await hass.async_block_till_done()
         entity_id = _get_entity_id(hass, "climate", f"{DEVICE_ID}_climate")
         state = hass.states.get(entity_id)
@@ -166,7 +189,9 @@ class TestClimateState:
         assert state.state == HVACMode.OFF
 
         mock_client.get_status.return_value = replace(mock_status, hvac_mode=None)
-        await coordinator.async_refresh()
+        coordinator.push_status_from_service(
+            replace(mock_client.get_status.return_value)
+        )
         await hass.async_block_till_done()
         state = hass.states.get(entity_id)
         assert state is not None
@@ -380,7 +405,9 @@ class TestClimateCommands:
     ) -> None:
         """set_temperature with hvac_mode powers on, sets the mode, then the temp."""
         mock_client.get_status.return_value = replace(mock_status, power=Power.OFF)
-        await setup_integration.runtime_data.coordinator.async_refresh()
+        setup_integration.runtime_data.coordinator.push_status_from_service(
+            replace(mock_client.get_status.return_value)
+        )
         await hass.async_block_till_done()
         entity_id = _get_entity_id(hass, "climate", f"{DEVICE_ID}_climate")
         state = hass.states.get(entity_id)
@@ -462,7 +489,9 @@ class TestClimateCommands:
             supported_modes=supported_modes,
         )
         entry = hass.config_entries.async_entries(DOMAIN)[0]
-        await entry.runtime_data.coordinator.async_refresh()
+        entry.runtime_data.coordinator.push_status_from_service(
+            replace(mock_client.get_status.return_value)
+        )
         await hass.async_block_till_done()
         entity_id = _get_entity_id(hass, "climate", f"{DEVICE_ID}_climate")
 

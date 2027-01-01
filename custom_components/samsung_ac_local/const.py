@@ -13,7 +13,17 @@ LOGGER: Logger = getLogger(__package__)
 DOMAIN = "samsung_ac_local"
 
 # Network
-DTLS_PORT = 49154
+DTLS_PORT = 49155
+DTLS_FALLBACK_PORTS: tuple[int, ...] = (49154,)
+
+# CoAP message types (RFC 7252 section 1.2)
+COAP_TYPE_CON = 0
+COAP_TYPE_NON = 1
+COAP_TYPE_ACK = 2
+COAP_TYPE_RST = 3
+
+# Max packets drained non-blockingly before a new request (bounded loop)
+MAX_DRAIN_PACKETS = 32
 # OpenSSL's DTLS1_2_VERSION, which pyOpenSSL does not export. The AC only speaks
 # DTLS 1.2 and fails the handshake when the ClientHello also offers DTLS 1.3,
 # which OpenSSL 4.1 does by default.
@@ -38,6 +48,9 @@ COAP_FORMAT_CBOR = 60
 # CoAP option delta/length extension threshold (RFC 7252 section 3.1)
 COAP_OPTION_EXT_THRESHOLD = 13
 COAP_OPTION_EXT_TWO_BYTE = 14
+
+# CoAP fixed header length in bytes
+COAP_HEADER_LEN = 4
 
 # CoAP payload marker byte (separates options from payload)
 COAP_PAYLOAD_MARKER = 0xFF

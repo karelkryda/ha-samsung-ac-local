@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from homeassistant.components.switch import SwitchEntity, SwitchEntityDescription
 from homeassistant.const import EntityCategory
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN, AirPurifyMode, AutoCleanSetting, BeepVolume, LightMode
@@ -17,8 +18,9 @@ from .coordinator import SamsungACCoordinator
 if TYPE_CHECKING:
     from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-    from .api import ACStatus, SamsungACClient
+    from .api import ACStatus
     from .data import SamsungACConfigEntry, SamsungACData
+    from .service import AcSessionService
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -84,9 +86,9 @@ async def async_setup_entry(
 ) -> None:
     """Set up Samsung AC switch entities."""
     data: SamsungACData = entry.runtime_data
-    device_id = data.device_info.mac_wifi or data.client.host
+    device_id = data.device_id
     async_add_entities(
-        SamsungACSwitch(data.coordinator, data.client, description, device_id)
+        SamsungACSwitch(data.coordinator, data.service, description, device_id)
         for description in SWITCHES
     )
 
@@ -100,7 +102,7 @@ class SamsungACSwitch(CoordinatorEntity[SamsungACCoordinator], SwitchEntity):
     def __init__(
         self,
         coordinator: SamsungACCoordinator,
-        client: SamsungACClient,
+        service: AcSessionService,
         description: SamsungACSwitchDescription,
         device_id: str,
     ) -> None:
@@ -109,13 +111,13 @@ class SamsungACSwitch(CoordinatorEntity[SamsungACCoordinator], SwitchEntity):
 
         Args:
             coordinator: The data update coordinator.
-            client: The Samsung AC client for sending commands.
+            service: Session service handling command queue.
             description: Entity description defining the switch type.
             device_id: Device identifier (MAC or host).
 
         """
         super().__init__(coordinator)
-        self._client = client
+        self._service = service
         self.entity_description = description
         self._attr_unique_id = f"{device_id}_{description.key}"
         self._attr_device_info = {"identifiers": {(DOMAIN, device_id)}}
@@ -142,8 +144,11 @@ class SamsungACSwitch(CoordinatorEntity[SamsungACCoordinator], SwitchEntity):
         await self._async_set(self.entity_description.off_value)
 
     async def _async_set(self, value: Any) -> None:
-        """Send command and update optimistically on success."""
+        """Send command via session service and update optimistically on success."""
         desc = self.entity_description
-        method = getattr(self._client, _SET_METHODS[desc.key])
-        if await self.hass.async_add_executor_job(method, value):
-            self.coordinator.async_update_optimistic(**{desc.status_attr: value})
+        method = _SET_METHODS[desc.key]
+        ok = bool(await self._service.async_call(method, value))
+        if not ok:
+            msg = f"Кондиционер недоступен или не подтвердил команду ({method})"
+            raise HomeAssistantError(msg)
+        self.coordinator.async_update_optimistic(**{desc.status_attr: value})

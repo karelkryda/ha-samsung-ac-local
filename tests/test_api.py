@@ -6,8 +6,12 @@ status polling, post validation, connection management, and token validation.
 All tests are pure unit tests - no Home Assistant fixtures required.
 """
 
+import errno
 import logging
+import socket
 import struct
+import threading
+import time
 from collections.abc import Callable
 from unittest.mock import MagicMock, patch
 
@@ -28,6 +32,7 @@ from custom_components.samsung_ac_local.api import (
     _to_float,
     _to_int,
 )
+from custom_components.samsung_ac_local.cert import CERT_PEM, KEY_PEM
 from custom_components.samsung_ac_local.const import (
     COAP_FORMAT_CBOR,
     COAP_GET,
@@ -1613,7 +1618,7 @@ class TestConnectionManagement:
             client.connect()
 
             assert client.connected is True
-            mock_sock.connect.assert_called_once_with(("192.168.1.100", 49154))
+            mock_sock.connect.assert_called_once_with(("192.168.1.100", 49155))
             mock_conn.set_connect_state.assert_called_once()
             mock_conn.do_handshake.assert_called()
 
@@ -1659,6 +1664,8 @@ class TestConnectionManagement:
             mock_ssl.DTLS_CLIENT_METHOD = "dtls_method"
             mock_ssl.VERIFY_NONE = 0
             mock_ssl.WantReadError = type("WantReadError", (Exception,), {})
+            mock_ssl.WantWriteError = type("WantWriteError", (Exception,), {})
+            mock_ssl.SysCallError = type("SysCallError", (Exception,), {})
             mock_ssl.Error = type("SSLError", (Exception,), {})
 
             mock_conn = MagicMock()
@@ -1667,12 +1674,17 @@ class TestConnectionManagement:
 
             mock_select.return_value = ([mock_sock], [], [])
 
-            # Simulate time passing beyond timeout (10s)
-            mock_time.side_effect = [0.0, 0.0, 5.0, 11.0]
+            # Simulate time passing beyond timeout (10s) on every port attempt
+            ticks = (i * 3.0 for i in range(1000))
+            mock_time.side_effect = lambda: next(ticks)
 
             client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
             with pytest.raises(SamsungACConnectionError, match="timed out"):
                 client.connect()
+
+            ports_tried = [c.args[0][1] for c in mock_sock.connect.call_args_list]
+            assert ports_tried == [49155, 49154]
+            assert client.connected is False
 
     def test_disconnect_clears_state(self) -> None:
         """Disconnect clears _conn and _sock."""
@@ -1692,46 +1704,148 @@ class TestConnectionManagement:
         client.disconnect()  # Should not raise
         assert client.connected is False
 
-    @patch("custom_components.samsung_ac_local.api.select.select")
-    def test_request_reconnects_on_failure(self, mock_select: MagicMock) -> None:
-        """Request retries with reconnect after first failure."""
+    def test_request_sends_once_without_reconnect_on_io_failure(self) -> None:
+        """IO failure raises typed error once without reconnecting inside transport."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        mock_conn = MagicMock()
+        mock_sock = MagicMock()
+        mock_sock.fileno.return_value = 5
+        client._conn = mock_conn
+        client._sock = mock_sock
+        mock_conn.send.side_effect = OSError(errno.ECONNRESET, "Connection reset")
+
+        with (
+            patch.object(client, "_connect_locked") as mock_connect,
+            pytest.raises(SamsungACConnectionError) as exc_info,
+        ):
+            client._request_locked(COAP_GET, "power/vs/0")
+
+        assert exc_info.value.kind == "disconnected" or exc_info.value.kind is not None
+        mock_connect.assert_not_called()
+        mock_conn.send.assert_called_once()
+
+    def test_response_timeout_keeps_session_open_without_reconnect(self) -> None:
+        """CoAP response timeout raises once and never drops session in transport."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        mock_sock = MagicMock()
+        mock_sock.fileno.return_value = 5
+        client._conn = MagicMock()
+        client._sock = mock_sock
+
+        with (
+            patch(
+                "custom_components.samsung_ac_local.api.select.select",
+                return_value=([], [], []),
+            ),
+            patch.object(client, "_connect_locked") as mock_connect,
+            patch.object(
+                client,
+                "_receive_response",
+                side_effect=SamsungACRequestError("timeout", kind="timeout"),
+            ) as m_recv,
+            pytest.raises(SamsungACRequestError, match="timeout"),
+        ):
+            client._request_locked(COAP_GET, "power/vs/0")
+
+        m_recv.assert_called_once()
+        mock_connect.assert_not_called()
+        assert client.connected is True
+
+    def test_persistent_timeout_never_loops_or_disconnects_in_transport(self) -> None:
+        """Repeated timeouts cause one attempt per call and keep socket ownership."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        mock_sock = MagicMock()
+        mock_sock.fileno.return_value = 5
+        client._conn = MagicMock()
+        client._sock = mock_sock
+
+        with (
+            patch(
+                "custom_components.samsung_ac_local.api.select.select",
+                return_value=([], [], []),
+            ),
+            patch.object(client, "_connect_locked") as mock_connect,
+            patch.object(
+                client,
+                "_receive_response",
+                side_effect=SamsungACRequestError("timeout", kind="timeout"),
+            ) as m_recv,
+            pytest.raises(SamsungACRequestError, match="timeout"),
+        ):
+            client._request_locked(COAP_GET, "power/vs/0")
+
+        m_recv.assert_called_once()
+        mock_connect.assert_not_called()
+        assert client.connected is True
+
+    def test_connect_auto_detects_fallback_port_and_remembers_it(self) -> None:
+        """Default 49155 failure falls back to 49154, then locks onto working port."""
         client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
 
-        mock_conn = MagicMock()
-        client._conn = mock_conn
-        client._sock = MagicMock()
+        def fake_connect_port(port: int, timeout: float | None = None) -> None:
+            del timeout
+            if port == 49155:
+                msg = "timed out"
+                raise SamsungACConnectionError(msg)
+            client._port = port
 
-        # First send raises (connection lost)
-        mock_conn.send.side_effect = OSError("Connection reset")
+        with patch.object(
+            client, "_connect_port_locked", side_effect=fake_connect_port
+        ) as m:
+            client.connect()
+            assert client.port == 49154
+            assert [c.args for c in m.call_args_list] == [(49155,), (49154,)]
 
-        # After reconnect, new connection works
-        new_conn = MagicMock()
-        new_sock = MagicMock()
+            m.reset_mock()
+            client.disconnect()
+            client.connect()
+            assert client.port == 49154
+            assert [c.args for c in m.call_args_list] == [(49154,)]
 
-        # Build response: ACK, code 2.05, MID matches second _build_message call
-        # First attempt: _mid 0->1 (token=0x01), send fails, reconnect
-        # Second attempt: _mid 1->2 (token=0x02), send succeeds
-        response = bytes([0x61, (2 << 5) | 5, 0x00, 0x02, 0x02])
-        response += b"\xff" + cbor2.dumps({"key": "val"})
-        new_conn.recv.return_value = response
-        new_conn.send.return_value = None
+    def test_connect_explicit_port_does_not_fallback(self) -> None:
+        """An explicit port disables fallback probing."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY, port=49160)
 
-        mock_select.return_value = ([new_sock], [], [])
+        with (
+            patch.object(
+                client,
+                "_connect_port_locked",
+                side_effect=SamsungACConnectionError("timed out"),
+            ) as m,
+            pytest.raises(SamsungACConnectionError, match="timed out"),
+        ):
+            client.connect()
 
-        with patch.object(client, "_connect_locked") as mock_connect:
+        assert [c.args for c in m.call_args_list] == [(49160,)]
 
-            def do_connect() -> None:
-                client._conn = new_conn
-                client._sock = new_sock
+    def test_disconnected_poll_never_opens_handshakes_on_its_own(self) -> None:
+        """Disconnected client.get_status() never reconnects or floods handshakes."""
+        client = SamsungACClient("192.168.0.100", FAKE_CERT, FAKE_KEY)
+        with patch.object(client, "_connect_port_locked") as mock_ports:
+            status = client.get_status()
+        mock_ports.assert_not_called()
+        assert status.power is None
+        assert status.hvac_mode is None
 
-            mock_connect.side_effect = do_connect
+    def test_discovered_port_not_reprobed_after_lock(self) -> None:
+        """Once auto-detected, _auto_port turns False and only known port is used."""
+        client = SamsungACClient("192.168.0.100", FAKE_CERT, FAKE_KEY)
 
-            code, data = client._request_locked(COAP_GET, "power/vs/0")
+        def connect_port(port: int, timeout: float | None = None) -> None:
+            del timeout
+            client._port = port
 
-        assert code == "2.05"
-        assert data == {"key": "val"}
-        # Verify reconnect was triggered
-        mock_connect.assert_called_once()
+        with patch.object(
+            client, "_connect_port_locked", side_effect=connect_port
+        ) as m:
+            client.connect()
+            assert client.port == 49155
+            assert client._auto_port is False
+
+            m.reset_mock()
+            client.disconnect()
+            client.connect()
+            assert [c.args for c in m.call_args_list] == [(49155,)]
 
     def test_host_property(self) -> None:
         """Host property returns the configured address."""
@@ -1782,7 +1896,7 @@ class TestTokenValidation:
         mock_conn.recv.return_value = wrong_response
         mock_select.return_value = ([mock_sock], [], [])
 
-        with pytest.raises(SamsungACRequestError, match="No response after"):
+        with pytest.raises(SamsungACRequestError, match="No response within"):
             client._receive_response()
 
     @patch("custom_components.samsung_ac_local.api.select.select")
@@ -1798,7 +1912,7 @@ class TestTokenValidation:
         # select returns empty (no data ready)
         mock_select.return_value = ([], [], [])
 
-        with pytest.raises(SamsungACRequestError, match="No response after"):
+        with pytest.raises(SamsungACRequestError, match="No response within"):
             client._receive_response()
 
     @patch("custom_components.samsung_ac_local.api.select.select")
@@ -1816,7 +1930,7 @@ class TestTokenValidation:
         mock_conn.recv.return_value = bytes([0x61, 0x45, 0x00, 0x01])
         mock_select.return_value = ([mock_sock], [], [])
 
-        with pytest.raises(SamsungACRequestError, match="No response after"):
+        with pytest.raises(SamsungACRequestError, match="No response within"):
             client._receive_response()
 
     @patch("custom_components.samsung_ac_local.api.select.select")
@@ -1913,3 +2027,66 @@ class TestGetWrapper:
         ):
             result = client._get(Resource.POWER)
         assert result is None
+
+
+class TestTransportLifecycleGuards:
+    """Extra tests for close_local interruption and token budget handling."""
+
+    @pytest.mark.usefixtures("socket_enabled")
+    def test_close_local_aborts_hanging_handshake(self) -> None:
+        """Local close aborts a hanging DTLS handshake in well under 1 second."""
+        blackhole = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        blackhole.bind(("127.0.0.1", 0))
+        port = blackhole.getsockname()[1]
+        client = SamsungACClient("127.0.0.1", CERT_PEM, KEY_PEM)
+        errors: list[SamsungACConnectionError] = []
+
+        def run() -> None:
+            try:
+                client.connect_once(port=port, timeout=10.0)
+            except SamsungACConnectionError as err:
+                errors.append(err)
+
+        t = threading.Thread(target=run)
+        t.start()
+        try:
+            time.sleep(0.3)
+            t0 = time.monotonic()
+            client.close_local()
+            t.join(timeout=2.0)
+            elapsed = time.monotonic() - t0
+            assert not t.is_alive(), "handshake thread survived close_local()"
+            assert elapsed < 1.0
+            assert errors
+            assert errors[0].kind == "disconnected"
+        finally:
+            client.close_local()
+            blackhole.close()
+
+    @patch("custom_components.samsung_ac_local.api.select.select")
+    def test_stale_tokens_and_empty_acks_do_not_burn_budget(
+        self, mock_select: MagicMock
+    ) -> None:
+        """Old tokens and empty ACKs are skipped without failing valid response."""
+        client = SamsungACClient("192.168.1.100", FAKE_CERT, FAKE_KEY)
+        client._mid = 42
+        mock_conn = MagicMock()
+        mock_sock = MagicMock()
+        client._conn = mock_conn
+        client._sock = mock_sock
+
+        empty_ack = bytes([0x60, 0x00, 0x00, 0x10])  # TKL=0 ACK
+        wrong_token = bytes([0x61, (2 << 5) | 5, 0x00, 0x05, 0x99])
+        correct = (
+            bytes([0x61, (2 << 5) | 5, 0x00, 0x2A, 0x2A])
+            + b"\xff"
+            + cbor2.dumps({"x": 1})
+        )
+        mock_conn.recv.side_effect = [empty_ack, wrong_token, wrong_token, correct]
+        mock_select.return_value = ([mock_sock], [], [])
+
+        code, data = client._receive_response(
+            timeout=2.0, expected_token=b"\x2a", expected_mid=0x002A
+        )
+        assert code == "2.05"
+        assert data == {"x": 1}

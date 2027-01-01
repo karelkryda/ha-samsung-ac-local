@@ -4,11 +4,12 @@ Samsung AC local DTLS/CoAP client.
 Provides a blocking, thread-safe DTLS client for Samsung OCF air conditioners.
 Uses pyOpenSSL for DTLS transport and CBOR for CoAP payload encoding.
 
-The integration calls all public methods via ``hass.async_add_executor_job``
-since the underlying UDP/DTLS I/O is synchronous.
+Runtime calls are serialized by ``AcSessionService`` on its single dedicated
+worker thread (``config_flow`` only uses ``connect()`` during initial setup).
 """
 
 import contextlib
+import errno
 import select
 import socket
 import struct
@@ -16,7 +17,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import cbor2
 from OpenSSL import SSL, crypto
@@ -24,18 +25,23 @@ from OpenSSL import SSL, crypto
 from .const import (
     COAP_FORMAT_CBOR,
     COAP_GET,
+    COAP_HEADER_LEN,
     COAP_NOT_FOUND,
     COAP_OPTION_EXT_THRESHOLD,
     COAP_OPTION_EXT_TWO_BYTE,
     COAP_PAYLOAD_MARKER,
     COAP_POST,
+    COAP_TYPE_ACK,
+    COAP_TYPE_RST,
     DTLS1_2_VERSION,
+    DTLS_FALLBACK_PORTS,
     DTLS_PORT,
     FAN_INDEX_TO_MODE,
     FAN_MODE_TO_INDEX,
     HVAC_MODE_WIND,
     LIGHT_OPTION,
     LOGGER,
+    MAX_DRAIN_PACKETS,
     SAMSUNG_PREFIX,
     AirPurifyMode,
     AutoCleanAction,
@@ -52,6 +58,9 @@ from .const import (
     SwingMode,
     TemperatureUnit,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # The Light mode option is inverted relative to the panel state
 _LIGHT_OPTION_INVERSE: dict[LightMode, LightMode] = {
@@ -71,12 +80,68 @@ _OSCILLATION_TO_SWING: dict[tuple[Oscillation, Oscillation], SwingMode] = {
 }
 
 
+# Error kinds used by the lifecycle service to distinguish physical causes
+KIND_TIMEOUT = "timeout"
+KIND_PORT_CLOSED = "port_closed"
+KIND_NETWORK_UNREACHABLE = "network_unreachable"
+KIND_SSL_PROTOCOL = "ssl_protocol"
+KIND_CLOSED_BY_PEER = "closed_by_peer"
+KIND_DISCONNECTED = "disconnected"
+KIND_RESET = "reset"
+
+
+def _classify_exception_kind(err: BaseException) -> str:
+    """Map OS/SSL/pyOpenSSL SysCallError to a physical failure kind."""
+    kind = KIND_DISCONNECTED
+    eno = getattr(err, "errno", None)
+    if eno is None and getattr(err, "args", ()) and isinstance(err.args[0], int):
+        eno = err.args[0]
+    msg = str(err).lower()
+
+    if isinstance(err, (TimeoutError, socket.timeout)):
+        kind = KIND_TIMEOUT
+    elif isinstance(err, SSL.ZeroReturnError):
+        kind = KIND_CLOSED_BY_PEER
+    elif eno in (
+        errno.EHOSTUNREACH,
+        errno.ENETUNREACH,
+        errno.ENETDOWN,
+        errno.EHOSTDOWN,
+    ):
+        kind = KIND_NETWORK_UNREACHABLE
+    elif eno == errno.ECONNREFUSED:
+        kind = KIND_PORT_CLOSED
+    elif any(
+        token in msg
+        for token in (
+            "unexpected message",
+            "wrong version",
+            "bad record",
+            "decrypt",
+            "handshake failure",
+            "sslv3",
+        )
+    ):
+        kind = KIND_SSL_PROTOCOL
+    return kind
+
+
 class SamsungACConnectionError(Exception):
-    """Raised when the DTLS connection cannot be established."""
+    """Raised when the DTLS connection cannot be established or is lost."""
+
+    def __init__(self, message: str, kind: str = KIND_DISCONNECTED) -> None:
+        """Initialize connection error with message and failure kind."""
+        super().__init__(message)
+        self.kind = kind
 
 
 class SamsungACRequestError(Exception):
     """Raised when a CoAP request fails or receives no response."""
+
+    def __init__(self, message: str, kind: str = KIND_TIMEOUT) -> None:
+        """Initialize request error with message and failure kind."""
+        super().__init__(message)
+        self.kind = kind
 
 
 @dataclass
@@ -173,18 +238,18 @@ class SamsungACClient:
     """
 
     # DTLS handshake timeout (AC takes ~4-5s)
-    _timeout: float = 10.0
-    # Per-response wait time for CoAP replies (~50-100ms typical)
-    _recv_timeout: float = 3.0
-    # Receive attempts per request before declaring failure
-    _max_retries: int = 2
+    _timeout: float = 8.0
+    # Per-response deadline for CoAP replies (~50-100ms typical)
+    _recv_timeout: float = 2.0
+    # Timeout for write (POST) replies
+    _post_timeout: float = 3.0
 
     def __init__(
         self,
         host: str,
         cert_pem: str,
         key_pem: str,
-        port: int = DTLS_PORT,
+        port: int | None = None,
     ) -> None:
         """
         Initialize the client.
@@ -193,16 +258,24 @@ class SamsungACClient:
             host: AC IP address on the local network.
             cert_pem: Client certificate in PEM format.
             key_pem: Client EC private key in PEM format (no passphrase).
-            port: AC DTLS port (default 49154).
+            port: AC DTLS port, or None to auto-detect (49155 first,
+                then fallback ports).
 
         """
         self._host = host
-        self._port = port
+        self._port = port if port is not None else DTLS_PORT
+        self._auto_port = port is None
+        self._poll_aborted = False
+        self.pacing_s = 0.0
+        self.rx_counter = 0
+        self.last_rtt_s: float | None = None
         self._cert_pem = cert_pem
         self._key_pem = key_pem
 
         self._conn: SSL.Connection | None = None
         self._sock: socket.socket | None = None
+        self._connecting_sock: socket.socket | None = None
+        self._close_epoch: int = 0
         self._mid: int = 0
         self._lock = threading.Lock()
 
@@ -219,62 +292,156 @@ class SamsungACClient:
         # only in temperatures/vs/0
         self._temperature_in_items = False
 
+    def configure_timeouts(self, coap_timeout: float, post_timeout: float) -> None:
+        """
+        Configure CoAP response deadlines applied to subsequent requests.
+
+        Args:
+            coap_timeout: Deadline in seconds for one GET response.
+            post_timeout: Deadline in seconds for one POST response.
+
+        """
+        self._recv_timeout = coap_timeout
+        self._post_timeout = post_timeout
+
     @property
     def host(self) -> str:
         """Return the AC host address."""
         return self._host
 
     @property
+    def port(self) -> int:
+        """Return the current or last successfully used DTLS port."""
+        return self._port
+
+    @property
     def connected(self) -> bool:
         """Return True if the DTLS connection is active."""
         return self._conn is not None
 
-    def connect(self) -> None:
+    def connect(self, timeout: float | None = None, port: int | None = None) -> None:
         """
-        Establish the DTLS connection.
+        Establish one DTLS session (used by setup validation).
+
+        Tries known port first (default 49155), then configured fallback ports
+        once without any internal cooldown loop.
+
+        Args:
+            timeout: Optional per-port handshake deadline in seconds.
+            port: Optional explicit port override.
 
         Raises:
-            SamsungACConnectionError: If the handshake fails or times out.
+            SamsungACConnectionError: If all candidate ports fail.
 
         """
         with self._lock:
-            self._connect_locked()
+            self.close_local()
+            target_port = (
+                port if port is not None else (None if self._auto_port else self._port)
+            )
+            if target_port is not None:
+                candidates = [target_port]
+            else:
+                candidates = [
+                    self._port,
+                    *(p for p in DTLS_FALLBACK_PORTS if p != self._port),
+                ]
+            last_error: SamsungACConnectionError | None = None
+            for cand in candidates:
+                try:
+                    self._connect_port_locked(cand, timeout=timeout)
+                except SamsungACConnectionError as err:
+                    last_error = err
+                    continue
+                self._auto_port = False
+                return
+            if last_error is not None:
+                raise last_error
+            msg = "No DTLS ports configured"
+            raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED)
+
+    def connect_once(self, port: int, timeout: float | None = None) -> None:
+        """
+        Perform exactly one DTLS handshake attempt on a specific port.
+
+        No port fallback loop and no cooldown here: the lifecycle service
+        owns backoff scheduling. Closes any previous socket locally first.
+
+        Args:
+            port: DTLS UDP port to connect to.
+            timeout: Optional handshake deadline in seconds.
+
+        Raises:
+            SamsungACConnectionError: On handshake failure with physical kind.
+
+        """
+        self.close_local()
+        self._connect_port_locked(port, timeout=timeout)
+        self._auto_port = False
+
+    def close_local(self) -> None:
+        """
+        Close the UDP socket immediately without TLS shutdown (close_notify).
+
+        Safe to call from another thread to unblock a select()/recv() loop.
+
+        """
+        self._close_epoch += 1
+        sock = self._sock
+        csock = self._connecting_sock
+        self._sock = None
+        self._conn = None
+        self._connecting_sock = None
+        self._poll_aborted = True
+        for s_to_close in (sock, csock):
+            if s_to_close is not None:
+                with contextlib.suppress(OSError):
+                    s_to_close.close()
 
     def disconnect(self) -> None:
-        """Close the DTLS connection gracefully."""
-        with self._lock:
-            self._disconnect_locked()
+        """Close local socket immediately without TLS close_notify."""
+        self.close_local()
 
-    def get_status(self) -> ACStatus:
+    def poll_steps(self) -> list[tuple[str, Callable[[ACStatus], None]]]:
+        """Return ordered list of (name, poller) steps for cooperative polling."""
+        return [
+            ("power", self._poll_power),
+            ("mode", self._poll_mode),
+            ("temperatures", self._poll_temperatures),
+            ("fan", self._poll_fan),
+            ("swing", self._poll_swing),
+            ("humidity", self._poll_humidity),
+            ("convenient", self._poll_convenient),
+            ("light", self._poll_light),
+            ("air_purify", self._poll_air_purify),
+            ("auto_clean", self._poll_auto_clean),
+            ("filter", self._poll_filter),
+            ("energy", self._poll_energy),
+            ("rssi", self._poll_rssi),
+            ("alarms", self._poll_alarms),
+            ("ai_sleep", self._poll_ai_sleep),
+            ("mute_once", self._poll_mute_once),
+            ("cloud_connected", self._poll_cloud_connected),
+        ]
+
+    def get_status(self, base: ACStatus | None = None) -> ACStatus:
         """
-        Fetch the complete AC state.
+        Poll all resources once over the current session.
 
-        Queries all relevant CoAP resources and returns a populated ACStatus.
-        Individual fields will be None if the corresponding request failed.
+        Fields that do not answer keep their previous values from ``base``
+        (when supplied). Never reconnects or drops the socket on its own.
+
+        Args:
+            base: Optional previous snapshot to carry over missing fields from.
 
         Returns:
-            ACStatus dataclass with current AC state.
+            Updated ACStatus snapshot.
 
         """
-        status = ACStatus()
-        self._poll_power(status)
-        self._poll_mode(status)
-        self._poll_temperatures(status)
-        self._poll_fan(status)
-        self._poll_swing(status)
-        self._poll_humidity(status)
-        self._poll_convenient(status)
-        self._poll_light(status)
-        self._poll_air_purify(status)
-        self._poll_auto_clean(status)
-        self._poll_filter(status)
-        self._poll_energy(status)
-        self._poll_rssi(status)
-        self._poll_alarms(status)
-        self._poll_ai_sleep(status)
-        self._poll_mute_once(status)
-        self._poll_cloud_connected(status)
-
+        self._poll_aborted = False
+        status = base if base is not None else ACStatus()
+        for _name, step in self.poll_steps():
+            step(status)
         return status
 
     def get_device_info(self) -> DeviceInfo:
@@ -554,9 +721,11 @@ class SamsungACClient:
 
     # --- Connection management (private, caller must hold lock) ---
     def _connect_locked(self) -> None:
-        """Establish the DTLS connection."""
-        self._disconnect_locked()
+        """Compatibility wrapper calling single connect on current port."""
+        self.connect_once(self._port, timeout=self._timeout)
 
+    def _connect_port_locked(self, port: int, timeout: float | None = None) -> None:
+        """Establish a DTLS connection to a specific port."""
         ctx = SSL.Context(SSL.DTLS_CLIENT_METHOD)
         ctx.use_certificate(
             crypto.load_certificate(crypto.FILETYPE_PEM, self._cert_pem.encode())
@@ -568,69 +737,127 @@ class SamsungACClient:
         ctx.set_max_proto_version(DTLS1_2_VERSION)
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.settimeout(self._recv_timeout)
-        sock.connect((self._host, self._port))
+        try:
+            sock.connect((self._host, port))
+        except (OSError, SSL.Error, SSL.SysCallError) as err:
+            self._close_sock(sock)
+            kind = _classify_exception_kind(err)
+            msg = f"DTLS UDP connect to {self._host}:{port} failed: {err}"
+            raise SamsungACConnectionError(msg, kind=kind) from err
 
-        conn = SSL.Connection(ctx, sock)
-        conn.set_connect_state()
+        self._connecting_sock = sock
+        epoch = self._close_epoch
+        try:
+            conn = SSL.Connection(ctx, sock)
+            conn.set_connect_state()
+            t_start = time.monotonic()
+            try:
+                handshake_done = self._perform_handshake(
+                    conn, sock, port, timeout, epoch
+                )
+            except SamsungACConnectionError:
+                self._close_sock(sock)
+                raise
+            except (OSError, SSL.Error, SSL.SysCallError) as err:
+                self._close_sock(sock)
+                kind = _classify_exception_kind(err)
+                msg = f"DTLS handshake IO to {self._host}:{port} failed: {err}"
+                raise SamsungACConnectionError(msg, kind=kind) from err
+        finally:
+            if self._connecting_sock is sock:
+                self._connecting_sock = None
 
-        t_start = time.monotonic()
-        handshake_done = self._perform_handshake(conn, sock)
+        if self._close_epoch != epoch:
+            self._close_sock(sock)
+            msg = "DTLS handshake superseded by local close"
+            raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED)
+
         if not handshake_done:
-            sock.close()
-            msg = f"DTLS handshake to {self._host}:{self._port} timed out"
-            raise SamsungACConnectionError(msg)
+            self._close_sock(sock)
+            msg = f"DTLS handshake to {self._host}:{port} timed out"
+            raise SamsungACConnectionError(msg, kind=KIND_TIMEOUT)
 
         self._conn = conn
         self._sock = sock
-        elapsed = time.monotonic() - t_start
+        self._port = port
+        self._poll_aborted = False
         LOGGER.debug(
-            "DTLS connected to %s:%d in %.1fs", self._host, self._port, elapsed
+            "DTLS connected to %s:%d in %.3fs",
+            self._host,
+            port,
+            time.monotonic() - t_start,
         )
 
-    def _perform_handshake(self, conn: SSL.Connection, sock: socket.socket) -> bool:
-        """
-        Run the DTLS handshake with timeout and retry logic.
+    @staticmethod
+    def _close_sock(sock: socket.socket) -> None:
+        """Close UDP socket locally suppressing OS errors."""
+        with contextlib.suppress(OSError):
+            sock.close()
 
-        Returns True on success, False on timeout.
-        Raises SamsungACConnectionError on protocol errors.
-        """
-        deadline = time.monotonic() + self._timeout
-        while time.monotonic() < deadline:
+    def _perform_handshake(
+        self,
+        conn: SSL.Connection,
+        sock: socket.socket,
+        port: int = DTLS_PORT,
+        timeout: float | None = None,
+        epoch: int | None = None,
+    ) -> bool:
+        """Run DTLS handshake with hard deadline, checking local close every 0.2s."""
+        limit = self._timeout if timeout is None else timeout
+        deadline = time.monotonic() + limit
+        close_epoch = self._close_epoch if epoch is None else epoch
+        with contextlib.suppress(OSError):
+            sock.settimeout(0.2)
+        while True:
+            if self._close_epoch != close_epoch:
+                msg = "DTLS handshake aborted by local close"
+                raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
             try:
                 conn.do_handshake()
-            except SSL.WantReadError:
-                select.select([sock], [], [], self._recv_timeout)
+            except SSL.WantReadError, SSL.WantWriteError:
+                self._wait_handshake_io(sock, min(0.2, remaining), close_epoch)
                 continue
             except TimeoutError:
                 continue
-            except SSL.Error as err:
-                msg = f"DTLS handshake to {self._host}:{self._port} failed: {err}"
-                raise SamsungACConnectionError(msg) from err
+            except (SSL.Error, SSL.SysCallError, OSError) as err:
+                if self._close_epoch != close_epoch:
+                    msg = "DTLS handshake aborted by local close"
+                    raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED) from err
+                kind = _classify_exception_kind(err)
+                msg = f"DTLS handshake to {self._host}:{port} failed: {err}"
+                raise SamsungACConnectionError(msg, kind=kind) from err
             else:
+                if self._close_epoch != close_epoch:
+                    msg = "DTLS handshake superseded by local close"
+                    raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED)
                 return True
 
-        return False
+    def _wait_handshake_io(
+        self, sock: socket.socket, wait_s: float, close_epoch: int
+    ) -> None:
+        """Select on socket in short slices, aborting promptly on local close."""
+        try:
+            select.select([sock], [], [], wait_s)
+        except (OSError, ValueError) as err:
+            if self._close_epoch != close_epoch:
+                msg = "DTLS handshake aborted by local close"
+                raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED) from err
+            kind = _classify_exception_kind(err)
+            msg = f"DTLS select failed: {err}"
+            raise SamsungACConnectionError(msg, kind=kind) from err
 
     def _disconnect_locked(self) -> None:
-        """Close the DTLS connection and release the socket."""
-        if self._conn is not None:
-            with contextlib.suppress(SSL.Error, OSError):
-                self._conn.shutdown()
-
-            self._conn = None
-
-        if self._sock is not None:
-            with contextlib.suppress(OSError):
-                self._sock.close()
-
-            self._sock = None
-            LOGGER.debug("DTLS disconnected from %s", self._host)
+        """Close local socket immediately (no TLS shutdown)."""
+        self.close_local()
 
     def _ensure_connected(self) -> None:
-        """Connect if no active connection exists."""
+        """Raise if no active session exists (never connects implicitly)."""
         if self._conn is None:
-            self._connect_locked()
+            msg = "Session is not connected"
+            raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED)
 
     @property
     def _active_conn(self) -> SSL.Connection:
@@ -754,104 +981,229 @@ class SamsungACClient:
         method: int,
         path: str,
         payload: dict | None = None,
+        timeout: float | None = None,
     ) -> tuple[str | None, dict | None]:
         """
-        Send a CoAP request and wait for the response.
+        Send one CoAP message and wait once for its matching response.
 
-        Reconnects once on failure before raising.
+        Performs exactly ONE attempt over the existing session: never
+        reconnects, never closes the socket on response timeout, and never
+        loops through candidate ports. Session lifecycle belongs to
+        ``AcSessionService``.
+
+        Args:
+            method: CoAP method (GET/POST).
+            path: Resource path.
+            payload: Optional CBOR payload.
+            timeout: Optional response deadline in seconds.
+
+        Returns:
+            Tuple of response code and decoded dict.
+
+        Raises:
+            SamsungACConnectionError: On transport/session failure.
+            SamsungACRequestError: On response timeout or CoAP reset.
+
         """
-        for attempt in range(2):
+        self._ensure_connected()
+        if self.pacing_s > 0:
+            time.sleep(self.pacing_s)
+        self._drain_socket()
+
+        t_send = time.monotonic()
+        msg = self._build_message(method, path, payload)
+        expected_mid = self._mid
+        expected_token = bytes([self._mid & 0xFF])
+        try:
+            self._active_conn.send(msg)
+            code, data = self._receive_response(
+                timeout=self._recv_timeout if timeout is None else timeout,
+                expected_token=expected_token,
+                expected_mid=expected_mid,
+            )
+        except SamsungACRequestError:
+            raise
+        except SamsungACConnectionError:
+            raise
+        except (OSError, SSL.Error, SSL.SysCallError) as err:
+            msg = f"CoAP IO to {path} failed: {err}"
+            kind = _classify_exception_kind(err)
+            raise SamsungACConnectionError(msg, kind=kind) from err
+
+        self.rx_counter += 1
+        self.last_rtt_s = time.monotonic() - t_send
+        return code, data
+
+    def _drain_socket(self) -> int:
+        """Drain up to MAX_DRAIN_PACKETS stale datagrams without blocking."""
+        drained = 0
+        sock = self._sock
+        conn = self._conn
+        if sock is None or conn is None:
+            return 0
+        while drained < MAX_DRAIN_PACKETS:
             try:
-                self._ensure_connected()
-                msg = self._build_message(method, path, payload)
-                self._active_conn.send(msg)
-                return self._receive_response()
-            except SamsungACRequestError:
-                raise
-            except SamsungACConnectionError:
-                raise
-            except Exception as err:
-                if attempt == 0:
-                    LOGGER.debug("Request to %s failed, reconnecting: %s", path, err)
-                    self._disconnect_locked()
-                    continue
+                ready, _, _ = select.select([sock], [], [], 0)
+            except OSError:
+                break
+            if not ready:
+                break
+            try:
+                conn.recv(4096)
+            except OSError, SSL.Error:
+                break
+            drained += 1
+        return drained
 
-                msg_str = f"Request to {path} failed after reconnect: {err}"
-                raise SamsungACRequestError(msg_str) from err
+    def _is_closed_locally(self, epoch: int) -> bool:
+        """Return True if close_local() ran after epoch or session disconnected."""
+        return self._close_epoch != epoch or self._conn is None
 
-        # Unreachable but satisfies type checkers
-        return None, None
+    def _receive_response(
+        self,
+        timeout: float | None = None,
+        expected_token: bytes | None = None,
+        expected_mid: int | None = None,
+    ) -> tuple[str, dict | None]:
+        """
+        Wait for a CoAP response matching token until monotonic deadline.
 
-    def _receive_response(self) -> tuple[str, dict | None]:
-        """Wait for a CoAP response within the retry/timeout budget."""
-        expected_token = self._mid & 0xFF
-        # CoAP header is 4 bytes + 1 byte token (TKL=1)
-        token_offset = 4
-        min_response_len = token_offset + 1
+        Unlike the legacy loop, empty CoAP ACKs, RST for other MIDs, notifications
+        and foreign packets never burn request budget: they are skipped and we
+        keep waiting until the monotonic deadline.
 
-        for _ in range(self._max_retries):
-            ready, _, _ = select.select([self._active_sock], [], [], self._recv_timeout)
+        Args:
+            timeout: Overall deadline in seconds (default self._recv_timeout).
+            expected_token: Expected CoAP token bytes (default from current _mid).
+            expected_mid: Expected MID for piggyback ACKs (default current _mid).
+
+        Returns:
+            Parsed (code, payload) of the matching response.
+
+        Raises:
+            SamsungACRequestError: If deadline expires or our MID gets CoAP RST.
+            SamsungACConnectionError: If socket/SSL fails during receive.
+
+        """
+        limit = self._recv_timeout if timeout is None else timeout
+        token = bytes([self._mid & 0xFF]) if expected_token is None else expected_token
+        mid = self._mid if expected_mid is None else expected_mid
+        deadline = time.monotonic() + limit
+        sock = self._active_sock
+        epoch = self._close_epoch
+
+        while True:
+            if self._is_closed_locally(epoch):
+                msg = "session closed locally during CoAP receive"
+                raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                msg = f"No response within {limit:.2f}s for mid={mid}"
+                raise SamsungACRequestError(msg, kind=KIND_TIMEOUT)
+            try:
+                ready, _, _ = select.select([sock], [], [], min(remaining, 0.2))
+            except (OSError, ValueError) as err:
+                if self._is_closed_locally(epoch):
+                    msg = "session closed locally during CoAP select"
+                    raise SamsungACConnectionError(msg, kind=KIND_DISCONNECTED) from err
+                msg = f"CoAP select failed: {err}"
+                raise SamsungACConnectionError(
+                    msg, kind=_classify_exception_kind(err)
+                ) from err
             if not ready:
                 continue
 
-            data = self._active_conn.recv(4096)
+            try:
+                data = self._active_conn.recv(4096)
+            except (OSError, SSL.Error, SSL.SysCallError) as err:
+                msg = f"CoAP recv failed: {err}"
+                raise SamsungACConnectionError(
+                    msg, kind=_classify_exception_kind(err)
+                ) from err
 
-            # Validate token matches our request
-            if len(data) < min_response_len or data[token_offset] != expected_token:
-                LOGGER.debug(
-                    "Discarding mismatched response (expected token %02x, got %s)",
-                    expected_token,
-                    data[token_offset : token_offset + 1].hex()
-                    if len(data) > token_offset
-                    else "short",
-                )
-                continue
+            if self._packet_matches(data, token, mid):
+                return self._parse_response(data)
 
-            return self._parse_response(data)
+    @staticmethod
+    def _packet_matches(data: bytes, token: bytes, mid: int) -> bool:
+        """Return True only for our CoAP response; raises on RST for our MID."""
+        if len(data) < COAP_HEADER_LEN:
+            return False
+        mtype = (data[0] >> 4) & 0x03
+        tkl = data[0] & 0x0F
+        r_mid = struct.unpack("!H", data[2:4])[0]
 
-        msg = f"No response after {self._max_retries} attempts"
-        raise SamsungACRequestError(msg)
+        if tkl == 0:
+            if mtype == COAP_TYPE_RST and r_mid == mid:
+                msg = f"CoAP RST for mid={mid}"
+                raise SamsungACRequestError(msg, kind=KIND_RESET)
+            return False
+        if len(data) < COAP_HEADER_LEN + tkl:
+            return False
+        r_token = data[4 : 4 + tkl]
+        if r_token != token:
+            LOGGER.debug(
+                "Skipping non-matching CoAP packet token=%s expected=%s",
+                r_token.hex(),
+                token.hex(),
+            )
+            return False
+        return not (mtype == COAP_TYPE_ACK and r_mid != mid)
 
-    # --- Convenience wrappers (private) ---
     def _get(self, resource: Resource) -> dict | None:
         """GET a resource, returning the parsed payload or None."""
         _, data = self._get_response(resource)
         return data
 
-    def _get_response(self, resource: Resource) -> tuple[str | None, dict | None]:
+    def _get_response(
+        self,
+        resource: Resource,
+        timeout: float | None = None,
+    ) -> tuple[str | None, dict | None]:
         """
-        GET a resource, returning the response code and the parsed payload.
+        GET a resource once, returning the response code and parsed payload.
 
-        The code is None when the request failed. The payload is None unless
-        the code is 2.xx and the body is a dict.
+        Args:
+            resource: CoAP resource.
+            timeout: Optional response timeout override in seconds.
+
+        Returns:
+            Tuple (code, dict) or (None, None) on failure.
+
         """
-        with self._lock:
-            try:
-                code, data = self._request_locked(COAP_GET, resource.value)
-            except (SamsungACConnectionError, SamsungACRequestError) as err:
-                LOGGER.warning("GET %s failed: %s", resource.value, err)
-                return None, None
+        if self._poll_aborted:
+            return None, None
+        try:
+            code, data = self._request_locked(
+                COAP_GET, resource.value, None, timeout=timeout
+            )
+        except SamsungACConnectionError as err:
+            if err.kind in (KIND_DISCONNECTED, KIND_CLOSED_BY_PEER):
+                self._poll_aborted = True
+            LOGGER.debug("GET %s connection issue: %s", resource.value, err)
+            return None, None
+        except SamsungACRequestError as err:
+            LOGGER.debug("GET %s failed: %s", resource.value, err)
+            return None, None
 
         if code and code.startswith("2."):
             if isinstance(data, dict):
                 return code, data
-
-            LOGGER.debug(
-                "GET %s returned non-dict payload: %s", resource.value, type(data)
-            )
+            LOGGER.debug("GET %s returned non-dict payload", resource.value)
             return code, None
 
         LOGGER.debug("GET %s returned %s", resource.value, code)
         return code, None
 
     def _post(self, resource: Resource, payload: dict) -> bool:
-        """POST to a resource, returning True if the AC accepted the command."""
-        with self._lock:
-            try:
-                code, data = self._request_locked(COAP_POST, resource.value, payload)
-            except (SamsungACConnectionError, SamsungACRequestError) as err:
-                LOGGER.error("POST %s failed: %s", resource.value, err)
-                return False
+        """POST once to a resource (no reconnects) and validate response."""
+        try:
+            code, data = self._request_locked(
+                COAP_POST, resource.value, payload, timeout=self._post_timeout
+            )
+        except (SamsungACConnectionError, SamsungACRequestError) as err:
+            LOGGER.warning("POST %s failed: %s", resource.value, err)
+            return False
 
         if code != "2.04":
             LOGGER.warning("POST %s returned code %s", resource.value, code)
@@ -859,13 +1211,9 @@ class SamsungACClient:
 
         response = data.get("controlResponse") if isinstance(data, dict) else None
         if not response:
-            # Some firmwares answer a successful write without controlResponse
-            # and echo the written keys instead. The values can still be the
-            # old ones because the unit applies the write a few seconds later.
             written = {_bare_key(key) for key in payload}
             if isinstance(data, dict) and written & {_bare_key(key) for key in data}:
                 return True
-
             LOGGER.warning("POST %s: no controlResponse in reply", resource.value)
             return False
 
@@ -877,7 +1225,6 @@ class SamsungACClient:
 
         return accepted
 
-    # --- Status polling helpers (private) ---
     def _poll_power(self, status: ACStatus) -> None:
         data = self._get(Resource.POWER)
         if data:

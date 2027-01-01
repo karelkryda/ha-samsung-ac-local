@@ -6,40 +6,40 @@ Home Assistant custom integration for local control of Samsung OCF air condition
 
 ## Architecture
 
-- `api.py` - Blocking DTLS/CoAP client. Thread-safe, persistent connection, ~50ms per command. Uses pyOpenSSL (HA core dependency) + cbor2. Called via `async_add_executor_job`.
+- `service.py` - `AcSessionService`: owns the entire session lifecycle on a single dedicated worker thread (`ac-session-service-<port>`, never HA's shared `SyncWorker` pool). FSM states: `COLD_INIT`, `QUIET_GUARD`, `NETWORK_CHECK`, `CONNECTING`, `VERIFYING`, `READY`, `DEGRADED`, `BACKOFF`, `STOPPING`, `STOPPED`. FIFO command queue with `command_ttl`, cooperative polling in `poll_batch_size` batches checking the queue between batches, deterministic `run_step()` for tests with an injected `clock`. Logs `[AC-Service]` timing lines at INFO (`prev_state_time`, `quiet_planned`, `next_attempt_at`, `packets_during_quiet=0`).
+- `__init__.py` - Non-blocking `async_setup_entry`: registers platforms immediately in `unavailable` (`coordinator.push_unavailable_from_service`) and starts `AcSessionService` in the background. Never raises `ConfigEntryNotReady` for transient AC offline and never blocks HA bootstrap. `entity_device_id` and `device_info_cache` are persisted in `entry.data` so `unique_id`s and device identifiers never change across reloads. Status/unavailable callbacks cross from worker thread via `loop.call_soon_threadsafe`. `hass.data[DOMAIN]["service_persist"]` preserves `fail_streak` and quiet timestamps across reloads within one HA process. `_async_options_updated` calls `service.set_poll_interval` live (no reload).
+- `api.py` - Pure DTLS/CoAP transport and CBOR codec (`SamsungACClient`). `connect_once(port, timeout)` does exactly one handshake on `port`; `connect(port=None)` (used by `config_flow` only) tries `[self._port, *fallbacks]` once (default order 49155 then 49154) and locks `_auto_port=False` on success. No auto-reconnect, cooldown or port fallback inside `_request_locked` / `get_status`. `close_local()`/`disconnect()` close the UDP socket immediately without TLS shutdown (`close_notify`), closing `_connecting_sock` too and incrementing `_close_epoch`. `_perform_handshake` and `_receive_response` use 0.2 s `select` slices and check `_close_epoch` so external `close_local()` aborts within ~0.2 s. Typed errors: `SamsungACConnectionError` / `SamsungACRequestError` with `kind` (`timeout`, `port_closed`, `network_unreachable`, `ssl_protocol`, `closed_by_peer`, `disconnected`, `reset`). `poll_steps()` exposes individual `_poll_*` steps for cooperative batching; `_poll_*` write fields only when data arrived and `get_status(base)` merges partial results.
 - `cert.py` - Bundled self-signed EC certificate with the Samsung cloud server UUID. No external cert files needed.
-- `coordinator.py` - DataUpdateCoordinator polling `get_status()` every N seconds (configurable).
-- `climate.py` - ClimateEntity with HVAC modes, fan, swing, presets (convenient modes).
+- `coordinator.py` - Push-only `DataUpdateCoordinator` (`update_interval=None`). `push_status_from_service` / `push_unavailable_from_service` fan out status and offline state. `async_update_optimistic` holds fields for `OPTIMISTIC_HOLD_S` (5 s) so early poll snapshots do not overwrite fresh commands before the unit applies them.
+- `climate.py`, `switch.py`, `button.py` - Entities send commands via `await self._service.async_call(...)` (FIFO queue), raising `HomeAssistantError` on `False` and calling `coordinator.async_update_optimistic` on success. They never call `async_add_executor_job` for AC I/O.
 - `sensor.py` - 13 sensors (energy, temps, filter, RSSI, timers, freeze wash progress, etc.)
-- `switch.py` - 4 switches (light, beep, air purify, auto clean).
 - `binary_sensor.py` - 6 binary sensors (cloud connected, outdoor unit, auto clean active, freeze wash active, AI sleep, mute once).
-- `button.py` - 4 buttons (start/stop auto-clean cycle, start/stop freeze wash).
-- `config_flow.py` - Setup flow (host only) + options flow (poll interval).
-- `const.py` - All enums, resource paths, protocol constants.
-- `data.py` - Typed ConfigEntry runtime data.
+- `config_flow.py` - Setup flow (host only, `client.connect()` tries 49155 then 49154 once) + options flow (poll interval 5-300 s).
+- `const.py` - All enums, resource paths, protocol constants (`DTLS_PORT = 49155`, `DTLS_FALLBACK_PORTS = (49154,)`).
+- `data.py` - Typed ConfigEntry runtime data (`client`, `coordinator`, `device_info`, `service`, `device_id`).
 
 ## Protocol Details
 
-- Transport: DTLS 1.2 over UDP port 49154 (pyOpenSSL `DTLS_CLIENT_METHOD`, capped at DTLS 1.2 with `set_max_proto_version` because the AC fails handshakes that offer DTLS 1.3)
+- Transport: DTLS 1.2 over UDP port 49155 by default (`DTLS_PORT = 49155`; `ARA-WW-TP1-22-COMMON` units listen on 49155 while 49154 answers non-TLS CoAP with 4.x). Fallback port 49154 is only tried once during initial `config_flow` `client.connect()` and is never cycled at runtime. pyOpenSSL `DTLS_CLIENT_METHOD` capped at DTLS 1.2 with `set_max_proto_version` because the AC fails handshakes that offer DTLS 1.3.
 - Payload: CoAP (RFC 7252) with CBOR-encoded bodies
 - Auth: Self-signed EC cert with Samsung cloud UUID in subject field - device checks UUID against ACL
-- Handshake: ~4-5s initial, then persistent connection
+- Handshake: ~0.5-5s when module is healthy, hard deadline `handshake_timeout` (default 8s); module can wedge after hard session drops and stop answering handshakes for ~35-60 min while ICMP ping still works
 - Responses: Some resources use indefinite-length CBOR with 0xFF break codes
 - CoAP payload marker found by walking options structure (not naive byte search)
 
 ## Key Design Decisions
 
-- pyOpenSSL over python-mbedtls: HA runs on Alpine (musl), mbedtls has no musl wheels. pyOpenSSL is already in HA core.
-- Blocking client + executor: pyOpenSSL DTLS is synchronous. No async DTLS lib exists for Python.
-- Bundled certificate: The Samsung cloud UUID is global (same for all Samsung OCF devices) and provisioned into every device's ACL during SmartThings pairing. The AC does not verify cert chains - it only extracts the UUID and checks ACL. This means zero setup beyond providing the AC IP.
-- Class-level timeouts: 10s handshake, 3s recv - not configurable, they're protocol physics.
-- Token validation in responses: UDP can deliver stale/reordered packets.
+- Single-owner worker thread instead of HA executor pool: pyOpenSSL DTLS is synchronous; running parallel jobs on HA `SyncWorker` caused overlapping handshakes, cross-thread cooldown collisions and session kills. One thread executing `run_step()` serializes everything and never blocks the HA event loop.
+- No hidden reconnects or cooldowns inside `api.py`: the transport executes at most one attempt per call. Quiet windows and the backoff ladder (60/180/300/600 s, `ssl_protocol` minimum 180 s, `network_unreachable` 30 s, startup quiet 30 s) live exclusively in `AcSessionService`. During `QUIET_GUARD`/`BACKOFF`/`NETWORK_CHECK` zero packets are sent and queued commands are rejected with `False` (TTL expiry also returns `False` without sending).
+- No `close_notify` on disconnect: sending TLS shutdown into a dead channel can block on embedded modules; `close_local()` closes the socket fd directly to unblock `select`/`recv` immediately and signal workers via `_close_epoch`.
+- Resilient live session: a session is dead only after `session_dead_after` (default 60 s) of complete silence (`rx_counter` delta). Empty or partial polls merge into the last known `ACStatus` and put the FSM in `DEGRADED` without `unavailable` flapping.
+- Bundled certificate: The Samsung cloud UUID is global (same for all Samsung OCF devices) and provisioned into every device's ACL during SmartThings pairing. The AC does not verify cert chains - it only extracts the UUID and checks ACL.
+- Token and MID validation in responses: `_receive_response` skips mismatched tokens and empty ACKs (`TKL=0`) without consuming retries/budget, verifies piggyback ACK MID, and raises `kind="reset"` on CoAP RST for our MID.
 - Samsung uses Fahrenheit for outdoor temp in options array despite device locale.
 - `_get()` guards against non-dict CBOR responses (firmware quirk, returns None).
-- Optimistic state updates: after a command `_post()` confirms, entities update coordinator data immediately via `async_update_optimistic()`. No post-command polling. The regular poll cycle (configurable, default 30s) serves as reconciliation for side effects and external changes.
+- Optimistic state updates: after `_post()` confirms via the service queue, entities apply `async_update_optimistic` immediately and the coordinator holds those fields for 5 s against stale polls. Service schedules a reconciliation poll after `post_command_poll_delay` (default 3 s).
 - `_post()` validates: code == "2.04" AND controlResponse present AND (result is True OR errorCode == "unchanged"). Returns bool.
 - Some firmwares answer a write with the written keys echoed and no controlResponse. `_post()` accepts a 2.04 reply without controlResponse when it contains at least one written key, ignoring the `x.com.samsung.da.` prefix. Values are not compared because the unit applies writes a few seconds later.
-- `async_set_updated_data` resets the poll timer, preventing a scheduled poll from overwriting optimistic state with stale data.
 
 ## CoAP Observe (Push) - Discovered, Not Yet Implemented
 
@@ -69,7 +69,7 @@ Future enhancement: register Observe on all resources for instant push updates, 
 
 ## Testing
 
-Run `pytest tests/` from the project root. Tests mock the DTLS socket layer and do not require a live AC. Uses `pytest-homeassistant` for HA integration tests and plain pytest for protocol-level tests.
+Run `pytest tests/` from the project root (CI installs `requirements.txt` and runs `pytest tests/`). `tests/test_service.py` drives `AcSessionService.run_step()` directly on a fake clock for deterministic FSM timing tests plus real-thread start/stop tests; `tests/test_init.py` covers non-blocking config entry setup. Tests mock the DTLS socket layer and do not require a live AC (`TestTransportLifecycleGuards` uses a loopback UDP blackhole socket via `socket_enabled` to test `close_local()` interruption).
 
 ## Ruff Config
 

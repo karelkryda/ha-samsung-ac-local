@@ -6,7 +6,8 @@ mock config-entry helpers and a full HA test bed. Custom integrations
 are enabled by default.
 """
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
+from dataclasses import fields
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -104,6 +105,24 @@ def mock_client(mock_status: ACStatus, mock_device_info: DeviceInfo) -> MagicMoc
     client.disconnect.return_value = None
     client.get_status.return_value = mock_status
     client.get_device_info.return_value = mock_device_info
+    client.rx_counter = 0
+    client.pacing_s = 0.0
+
+    def _fake_poll_steps() -> list[tuple[str, Callable[[ACStatus], None]]]:
+        def _apply(st: ACStatus) -> None:
+            src = client.get_status.return_value
+            for f in fields(ACStatus):
+                setattr(st, f.name, getattr(src, f.name))
+            client.rx_counter += 1
+
+        return [("snapshot", _apply)]
+
+    client.poll_steps.side_effect = _fake_poll_steps
+
+    def _fake_connect_once(port: int, timeout: float | None = None) -> None:
+        del port, timeout
+
+    client.connect_once.side_effect = _fake_connect_once
     client.set_power.return_value = True
     client.set_hvac_mode.return_value = True
     client.set_target_temperature.return_value = True

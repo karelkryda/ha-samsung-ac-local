@@ -15,6 +15,7 @@ from homeassistant.components.climate.const import (
 )
 from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.core import callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import (
@@ -128,8 +129,8 @@ class SamsungACClimateEntity(CoordinatorEntity[SamsungACCoordinator], ClimateEnt
 
         """
         super().__init__(coordinator)
-        self._client = data.client
-        device_id = data.device_info.mac_wifi or data.client.host
+        self._service = data.service
+        device_id = data.device_id
         self._attr_unique_id = f"{device_id}_climate"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, device_id)},
@@ -180,6 +181,11 @@ class SamsungACClimateEntity(CoordinatorEntity[SamsungACCoordinator], ClimateEnt
         if self.coordinator.data:
             self._update_from_status(self.coordinator.data)
 
+        dev = self._service.device_info
+        if dev is not None and self._attr_device_info is not None:
+            self._attr_device_info["model"] = dev.model_id
+            self._attr_device_info["sw_version"] = dev.firmware_version
+
         self.async_write_ha_state()
 
     def _update_from_status(self, status: ACStatus | None) -> None:
@@ -227,71 +233,69 @@ class SamsungACClimateEntity(CoordinatorEntity[SamsungACCoordinator], ClimateEnt
         if status.convenient_mode:
             self._attr_preset_mode = _PRESET_MODE_MAP.get(status.convenient_mode)
 
+    async def _run_cmd(self, method: str, *args: object) -> bool:
+        """Run command via session service queue and raise on failure."""
+        ok = bool(await self._service.async_call(method, *args))
+        if not ok:
+            msg = (
+                "Кондиционер сейчас недоступен или не подтвердил команду "
+                f"({method}) — попробуйте позже"
+            )
+            raise HomeAssistantError(msg)
+        return True
+
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Set HVAC mode."""
         if hvac_mode == HVACMode.OFF:
             await self.async_turn_off()
         else:
             # Turn on if currently off
-            if (
-                self._attr_hvac_mode == HVACMode.OFF
-                and not await self.hass.async_add_executor_job(
-                    self._client.set_power, Power.ON
-                )
-            ):
-                return
+            if self._attr_hvac_mode == HVACMode.OFF:
+                await self._run_cmd("set_power", Power.ON)
 
             samsung_mode = _HVAC_MODE_REVERSE.get(hvac_mode)
-            if samsung_mode and await self.hass.async_add_executor_job(
-                self._client.set_hvac_mode, samsung_mode
-            ):
+            if samsung_mode and await self._run_cmd("set_hvac_mode", samsung_mode):
                 self.coordinator.async_update_optimistic(
                     power=Power.ON, hvac_mode=samsung_mode
                 )
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set target temperature, and the HVAC mode when one is given."""
-        # The set_temperature service does not check hvac_mode against the
-        # supported modes, so validate it before any command reaches the AC
         if (hvac_mode := kwargs.get(ATTR_HVAC_MODE)) is not None:
             await self.async_handle_set_hvac_mode_service(hvac_mode)
 
         temp = kwargs.get(ATTR_TEMPERATURE)
-        if temp is not None and await self.hass.async_add_executor_job(
-            self._client.set_target_temperature, float(temp)
+        if temp is not None and await self._run_cmd(
+            "set_target_temperature", float(temp)
         ):
             self.coordinator.async_update_optimistic(target_temperature=float(temp))
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """Set fan mode."""
         samsung_fan = _FAN_MODE_REVERSE.get(fan_mode)
-        if samsung_fan and await self.hass.async_add_executor_job(
-            self._client.set_fan_mode, samsung_fan
-        ):
+        if samsung_fan and await self._run_cmd("set_fan_mode", samsung_fan):
             self.coordinator.async_update_optimistic(fan_mode=samsung_fan)
 
     async def async_set_swing_mode(self, swing_mode: str) -> None:
         """Set swing mode."""
         samsung_swing = _SWING_MODE_REVERSE.get(swing_mode)
-        if samsung_swing and await self.hass.async_add_executor_job(
-            self._client.set_swing_mode, samsung_swing
-        ):
+        if samsung_swing and await self._run_cmd("set_swing_mode", samsung_swing):
             self.coordinator.async_update_optimistic(swing_mode=samsung_swing)
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         """Set preset (convenient) mode."""
         samsung_preset = _PRESET_MODE_REVERSE.get(preset_mode)
-        if samsung_preset and await self.hass.async_add_executor_job(
-            self._client.set_convenient_mode, samsung_preset
+        if samsung_preset and await self._run_cmd(
+            "set_convenient_mode", samsung_preset
         ):
             self.coordinator.async_update_optimistic(convenient_mode=samsung_preset)
 
     async def async_turn_on(self) -> None:
         """Turn the AC on."""
-        if await self.hass.async_add_executor_job(self._client.set_power, Power.ON):
+        if await self._run_cmd("set_power", Power.ON):
             self.coordinator.async_update_optimistic(power=Power.ON)
 
     async def async_turn_off(self) -> None:
         """Turn the AC off."""
-        if await self.hass.async_add_executor_job(self._client.set_power, Power.OFF):
+        if await self._run_cmd("set_power", Power.OFF):
             self.coordinator.async_update_optimistic(power=Power.OFF)

@@ -68,7 +68,7 @@ async def async_setup_entry(
 ) -> None:
     """Set up Samsung AC binary sensor entities."""
     data: SamsungACData = entry.runtime_data
-    device_id = data.device_info.mac_wifi or data.client.host
+    device_id = data.device_id
     async_add_entities(
         SamsungACBinarySensor(data.coordinator, description, device_id)
         for description in BINARY_SENSORS
